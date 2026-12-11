@@ -23,7 +23,11 @@ pub fn mean_obliquity_of_ecliptic_arcseconds(jme: f64) -> f64 {
 /// True obliquity of the ecliptic `ε = ε₀ / 3600 + Δε` (degrees). Equation 25.
 #[must_use]
 pub fn true_obliquity_of_ecliptic(jme: f64, delta_epsilon: f64) -> f64 {
-    mean_obliquity_of_ecliptic_arcseconds(jme) / 3600.0 + delta_epsilon
+    corrected_obliquity(mean_obliquity_of_ecliptic_arcseconds(jme), delta_epsilon)
+}
+
+pub(crate) const fn corrected_obliquity(mean_arcseconds: f64, delta_epsilon: f64) -> f64 {
+    mean_arcseconds / 3600.0 + delta_epsilon
 }
 
 #[cfg(test)]

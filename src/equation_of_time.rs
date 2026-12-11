@@ -63,32 +63,7 @@ pub fn equation_of_time(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::{APPARENT_MEAN_LONGITUDE_CORRECTION_DEGREES, equation_of_time, sun_mean_longitude};
-    use crate::apparent::{aberration_correction, apparent_sun_longitude};
-    use crate::equatorial::geocentric_right_ascension;
-    use crate::geocentric::{geocentric_latitude, geocentric_longitude};
-    use crate::heliocentric::{
-        earth_heliocentric_latitude, earth_heliocentric_longitude, earth_radius_vector,
-    };
-    use crate::nutation::nutation_in_longitude_and_obliquity;
-    use crate::obliquity::true_obliquity_of_ecliptic;
-    use crate::test_fixtures::{reference_jce, reference_jme};
-
-    fn reference_inputs() -> (f64, f64, f64, f64) {
-        let jce = reference_jce();
-        let jme = reference_jme();
-
-        let m = sun_mean_longitude(jme);
-        let (delta_psi, delta_epsilon) = nutation_in_longitude_and_obliquity(jce);
-        let epsilon = true_obliquity_of_ecliptic(jme, delta_epsilon);
-
-        let theta = geocentric_longitude(earth_heliocentric_longitude(jme));
-        let beta = geocentric_latitude(earth_heliocentric_latitude(jme));
-        let delta_tau = aberration_correction(earth_radius_vector(jme));
-        let lambda = apparent_sun_longitude(theta, delta_psi, delta_tau);
-        let alpha = geocentric_right_ascension(lambda, beta, epsilon);
-
-        (m, alpha, delta_psi, epsilon)
-    }
+    use crate::test_fixtures::{GEOCENTRIC_RIGHT_ASCENSION, TRUE_OBLIQUITY, reference_jme};
 
     #[test]
     fn sun_mean_longitude_matches_table_a5_1() {
@@ -114,8 +89,12 @@ mod tests {
 
     #[test]
     fn equation_of_time_matches_table_a5_1() {
-        let (m, alpha, delta_psi, epsilon) = reference_inputs();
-        let e = equation_of_time(m, alpha, delta_psi, epsilon);
+        let e = equation_of_time(
+            205.897_172_251_6,
+            GEOCENTRIC_RIGHT_ASCENSION,
+            -0.003_998_40,
+            TRUE_OBLIQUITY,
+        );
         assert!((e - 14.641_503).abs() < 1e-4_f64);
     }
 

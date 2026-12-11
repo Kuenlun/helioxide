@@ -11,8 +11,8 @@ use crate::time::{SpaTimeError, validate_spa_time};
 use thiserror::Error;
 
 use crate::{
-    SpaDateTime, apparent, equation_of_time, equatorial, geocentric, heliocentric, horizontal,
-    hour_angle, incidence, julian, nutation, obliquity, parallax, sidereal,
+    SpaDateTime, equation_of_time, geocentric, horizontal, hour_angle, incidence, julian, nutation,
+    parallax, sidereal,
 };
 
 /// Geographic and atmospheric description of the observation site.
@@ -68,10 +68,10 @@ impl Observer {
         pressure: f64,
         temperature: f64,
     ) -> Result<Self, ObserverError> {
-        if !latitude.is_finite() || !(-90.0_f64..=90.0_f64).contains(&latitude) {
+        if !(-90.0_f64..=90.0_f64).contains(&latitude) {
             return Err(ObserverError::InvalidLatitude(latitude));
         }
-        if !longitude.is_finite() || !(-180.0_f64..=180.0_f64).contains(&longitude) {
+        if !(-180.0_f64..=180.0_f64).contains(&longitude) {
             return Err(ObserverError::InvalidLongitude(longitude));
         }
         if !elevation.is_finite() {
@@ -204,10 +204,10 @@ impl Surface {
     /// and finite.
     #[inline]
     pub fn try_new(slope: f64, azimuth_rotation: f64) -> Result<Self, SurfaceError> {
-        if !slope.is_finite() || !(0.0_f64..=180.0_f64).contains(&slope) {
+        if !(0.0_f64..=180.0_f64).contains(&slope) {
             return Err(SurfaceError::InvalidSlope(slope));
         }
-        if !azimuth_rotation.is_finite() || !(-180.0_f64..=180.0_f64).contains(&azimuth_rotation) {
+        if !(-180.0_f64..=180.0_f64).contains(&azimuth_rotation) {
             return Err(SurfaceError::InvalidAzimuthRotation(azimuth_rotation));
         }
         Ok(Self {
@@ -370,10 +370,6 @@ impl SolarPosition {
     ///
     /// # Errors
     /// Returns [`SpaTimeError`] for an unsupported UTC date or invalid ΔT.
-    #[expect(
-        clippy::many_single_char_names,
-        reason = "Keep the parameter names and grouping used by the SPA equations."
-    )]
     pub fn compute_with_delta_t(
         datetime: &SpaDateTime,
         delta_t: f64,
@@ -386,31 +382,15 @@ impl SolarPosition {
         let jce = julian::julian_ephemeris_century(jde);
         let jme = julian::julian_ephemeris_millennium(jce);
 
-        let l = heliocentric::earth_heliocentric_longitude(jme);
-        let b = heliocentric::earth_heliocentric_latitude(jme);
-        let r = heliocentric::earth_radius_vector(jme);
-
-        let theta = geocentric::geocentric_longitude(l);
-        let beta = geocentric::geocentric_latitude(b);
-
+        let sun = geocentric::Ephemeris::at(jce);
         let [x0, x1, x2, x3, x4] = nutation::fundamental_arguments(jce);
-        let (delta_psi, delta_epsilon) = nutation::nutation_in_longitude_and_obliquity(jce);
-        // Evaluate equation 24 once and apply equation 25 inline.
-        let epsilon0_arcseconds = obliquity::mean_obliquity_of_ecliptic_arcseconds(jme);
-        let epsilon = epsilon0_arcseconds / 3_600.0_f64 + delta_epsilon;
-
-        let delta_tau = apparent::aberration_correction(r);
-        let lambda = apparent::apparent_sun_longitude(theta, delta_psi, delta_tau);
-
         let nu0 = sidereal::mean_sidereal_time(jd);
-        let nu = sidereal::apparent_sidereal_time(nu0, delta_psi, epsilon);
-
-        let alpha = equatorial::geocentric_right_ascension(lambda, beta, epsilon);
-        let delta = equatorial::geocentric_declination(lambda, beta, epsilon);
-
+        let nu = sidereal::apparent_sidereal_time(nu0, sun.nutation_longitude, sun.true_obliquity);
+        let alpha = sun.right_ascension;
+        let delta = sun.declination;
         let h = hour_angle::observer_local_hour_angle(nu, observer.longitude(), alpha);
 
-        let xi = parallax::equatorial_horizontal_parallax(r);
+        let xi = parallax::equatorial_horizontal_parallax(sun.radius);
         let topocentric = parallax::topocentric_equatorial_coordinates(
             alpha,
             delta,
@@ -439,7 +419,12 @@ impl SolarPosition {
         let azimuth = horizontal::topocentric_azimuth_angle(gamma);
 
         let m = equation_of_time::sun_mean_longitude(jme);
-        let eot = equation_of_time::equation_of_time(m, alpha, delta_psi, epsilon);
+        let eot = equation_of_time::equation_of_time(
+            m,
+            alpha,
+            sun.nutation_longitude,
+            sun.true_obliquity,
+        );
 
         Ok(Self {
             julian_day: jd,
@@ -447,22 +432,22 @@ impl SolarPosition {
             julian_century: jc,
             julian_ephemeris_century: jce,
             julian_ephemeris_millennium: jme,
-            earth_heliocentric_longitude: l,
-            earth_heliocentric_latitude: b,
-            earth_radius_vector: r,
-            geocentric_longitude: theta,
-            geocentric_latitude: beta,
+            earth_heliocentric_longitude: sun.longitude,
+            earth_heliocentric_latitude: sun.latitude,
+            earth_radius_vector: sun.radius,
+            geocentric_longitude: geocentric::geocentric_longitude(sun.longitude),
+            geocentric_latitude: geocentric::geocentric_latitude(sun.latitude),
             mean_elongation_moon_sun: x0,
             mean_anomaly_sun: x1,
             mean_anomaly_moon: x2,
             argument_latitude_moon: x3,
             ascending_longitude_moon: x4,
-            nutation_in_longitude: delta_psi,
-            nutation_in_obliquity: delta_epsilon,
-            mean_obliquity_arcseconds: epsilon0_arcseconds,
-            true_obliquity: epsilon,
-            aberration_correction: delta_tau,
-            apparent_sun_longitude: lambda,
+            nutation_in_longitude: sun.nutation_longitude,
+            nutation_in_obliquity: sun.nutation_obliquity,
+            mean_obliquity_arcseconds: sun.mean_obliquity,
+            true_obliquity: sun.true_obliquity,
+            aberration_correction: sun.aberration,
+            apparent_sun_longitude: sun.apparent_longitude,
             mean_sidereal_time: nu0,
             apparent_sidereal_time: nu,
             geocentric_right_ascension: alpha,
@@ -677,32 +662,12 @@ impl fmt::Display for SolarPosition {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::{Observer, ObserverError, SolarPosition, Surface, SurfaceError};
-    use crate::SpaDateTime;
-    use crate::test_fixtures::utc;
     use crate::test_fixtures::{
-        REFERENCE_ELEVATION_METRES, REFERENCE_LATITUDE_DEGREES, REFERENCE_LONGITUDE_DEGREES,
-        REFERENCE_PRESSURE_MILLIBARS, REFERENCE_TEMPERATURE_CELSIUS,
+        AZIMUTH, GEOCENTRIC_RIGHT_ASCENSION, LOCAL_HOUR_ANGLE, REFERENCE_DELTA_T_SECONDS,
+        REFERENCE_SURFACE_AZIMUTH_ROTATION_DEGREES, REFERENCE_SURFACE_SLOPE_DEGREES,
+        TOPOCENTRIC_DECLINATION, TOPOCENTRIC_HOUR_ANGLE, TRUE_OBLIQUITY, ZENITH,
+        assert_display_errors, reference_datetime, reference_observer,
     };
-    use core::fmt::{self, Write};
-
-    const REFERENCE_DELTA_T_SECONDS: f64 = 67.0;
-    const REFERENCE_SURFACE_SLOPE_DEGREES: f64 = 30.0;
-    const REFERENCE_SURFACE_AZIMUTH_ROTATION_DEGREES: f64 = -10.0;
-
-    fn reference_datetime() -> SpaDateTime {
-        SpaDateTime::new(utc(2003, 10, 17, 19, 30, 30))
-    }
-
-    fn reference_observer() -> Observer {
-        Observer::try_new(
-            REFERENCE_LATITUDE_DEGREES,
-            REFERENCE_LONGITUDE_DEGREES,
-            REFERENCE_ELEVATION_METRES,
-            REFERENCE_PRESSURE_MILLIBARS,
-            REFERENCE_TEMPERATURE_CELSIUS,
-        )
-        .unwrap()
-    }
 
     fn reference_surface() -> Surface {
         Surface::try_new(
@@ -737,9 +702,9 @@ mod tests {
         assert!((p.nutation_in_longitude - -0.003_998_40).abs() < 1e-8_f64);
         assert!((p.nutation_in_obliquity - 0.001_666_57).abs() < 1e-8_f64);
 
-        let epsilon0_round_trip = (23.440_465_f64 - 0.001_666_57_f64) * 3_600.0_f64;
+        let epsilon0_round_trip = (TRUE_OBLIQUITY - 0.001_666_57_f64) * 3_600.0_f64;
         assert!((p.mean_obliquity_arcseconds - epsilon0_round_trip).abs() < 0.1_f64);
-        assert!((p.true_obliquity - 23.440_465).abs() < 1e-6_f64);
+        assert!((p.true_obliquity - TRUE_OBLIQUITY).abs() < 1e-6_f64);
 
         assert!((p.apparent_sun_longitude - 204.008_551_928_1).abs() < 1e-6_f64);
 
@@ -748,21 +713,21 @@ mod tests {
         assert!((p.mean_sidereal_time - 318.515_578).abs() < 1e-4_f64);
         assert!((p.apparent_sidereal_time - 318.511_910).abs() < 1e-4_f64);
 
-        assert!((p.geocentric_right_ascension - 202.227_41).abs() < 1e-4_f64);
+        assert!((p.geocentric_right_ascension - GEOCENTRIC_RIGHT_ASCENSION).abs() < 1e-4_f64);
         assert!((p.geocentric_declination - -9.314_34).abs() < 1e-4_f64);
 
-        assert!((p.observer_local_hour_angle - 11.105_900).abs() < 1e-4_f64);
+        assert!((p.observer_local_hour_angle - LOCAL_HOUR_ANGLE).abs() < 1e-4_f64);
 
         assert!((p.topocentric_right_ascension - 202.227_04).abs() < 1e-4_f64);
-        assert!((p.topocentric_declination - -9.316_179).abs() < 1e-4_f64);
+        assert!((p.topocentric_declination - TOPOCENTRIC_DECLINATION).abs() < 1e-4_f64);
 
-        assert!((p.topocentric_local_hour_angle - 11.106_29).abs() < 1e-4_f64);
+        assert!((p.topocentric_local_hour_angle - TOPOCENTRIC_HOUR_ANGLE).abs() < 1e-4_f64);
 
-        assert!((p.topocentric_zenith - 50.111_62).abs() < 1e-4_f64);
-        assert!((p.topocentric_elevation_corrected - (90.0_f64 - 50.111_62)).abs() < 1e-4_f64);
+        assert!((p.topocentric_zenith - ZENITH).abs() < 1e-4_f64);
+        assert!((p.topocentric_elevation_corrected - (90.0_f64 - ZENITH)).abs() < 1e-4_f64);
         assert!((p.astronomers_azimuth - 14.340_24).abs() < 1e-4_f64);
         assert!((p.astronomers_azimuth_signed - 14.340_24).abs() < 1e-4_f64);
-        assert!((p.topocentric_azimuth - 194.340_24).abs() < 1e-4_f64);
+        assert!((p.topocentric_azimuth - AZIMUTH).abs() < 1e-4_f64);
 
         assert!((p.surface_incidence(reference_surface()) - 25.187_00).abs() < 1e-4_f64);
 
@@ -870,33 +835,9 @@ mod tests {
         );
     }
 
-    struct FailingWriter {
-        remaining: usize,
-    }
-
-    impl Write for FailingWriter {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            if s.len() > self.remaining {
-                self.remaining = 0;
-                Err(fmt::Error)
-            } else {
-                self.remaining = self.remaining.saturating_sub(s.len());
-                Ok(())
-            }
-        }
-    }
-
     #[test]
     fn display_propagates_writer_errors() {
-        let position = reference_position();
-        let rendered = format!("{position}");
-        let total = rendered.len();
-        for budget in 0..total {
-            let mut writer = FailingWriter { remaining: budget };
-            assert!(write!(&mut writer, "{position}").is_err());
-        }
-        let mut writer = FailingWriter { remaining: total };
-        assert!(write!(&mut writer, "{position}").is_ok());
+        assert_display_errors(&reference_position());
     }
 
     #[test]

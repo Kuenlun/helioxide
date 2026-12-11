@@ -2,9 +2,9 @@
 // helioxide - Rust implementation of NREL Solar Position Algorithm (SPA)
 // Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
 
-//! Shared scalar helpers used across the SPA pipeline.
+//! Truncation and angle normalization.
 
-const FULL_REVOLUTION_DEGREES: f64 = 360.0;
+pub(crate) const FULL_REVOLUTION_DEGREES: f64 = 360.0;
 
 /// `INT` of the NREL SPA paper: truncate towards zero.
 ///
@@ -23,14 +23,24 @@ pub const fn int(x: f64) -> f64 {
 #[inline]
 #[must_use]
 pub const fn limit_degrees(degrees: f64) -> f64 {
-    wrap_positive_period(degrees, FULL_REVOLUTION_DEGREES)
+    // The integer multiple of 360 is exact in this range. Use the
+    // general remainder for large arguments outside the SPA calendar.
+    const EXACT_INTEGER_LIMIT: f64 = 1.0 / f64::EPSILON;
+    let remainder = if degrees.abs() <= EXACT_INTEGER_LIMIT {
+        degrees - (degrees / FULL_REVOLUTION_DEGREES).trunc() * FULL_REVOLUTION_DEGREES
+    } else {
+        degrees % FULL_REVOLUTION_DEGREES
+    };
+    positive_remainder(remainder, FULL_REVOLUTION_DEGREES)
 }
 
 /// Wrap into `[0, period)` for a positive finite period, preserving non-finite inputs as NaN.
 #[inline]
 pub(crate) const fn wrap_positive_period(value: f64, period: f64) -> f64 {
-    // Hand-rolled `rem_euclid` because the stdlib one is not yet `const`.
-    let remainder = value % period;
+    positive_remainder(value % period, period)
+}
+
+const fn positive_remainder(remainder: f64, period: f64) -> f64 {
     if remainder < 0.0 {
         let wrapped = remainder + period;
         // A tiny negative remainder can round up to the excluded endpoint.
@@ -80,6 +90,19 @@ mod tests {
         assert_eq!(limit_degrees(-30.0), 330.0_f64);
         assert_eq!(limit_degrees(-720.0), 0.0_f64);
         assert_eq!(limit_degrees(-721.0), 359.0_f64);
+    }
+
+    #[test]
+    fn reducing_angles_preserves_both_sides_of_complete_turns() {
+        for turns in [1.0_f64, 2.0_f64, 1_024.0_f64, 1e6_f64, 1e12_f64, 1e14_f64] {
+            let full = turns * FULL_REVOLUTION_DEGREES;
+            for x in [full.next_down(), full, full.next_up()] {
+                for angle in [x, -x] {
+                    let expected = wrap_positive_period(angle, FULL_REVOLUTION_DEGREES);
+                    assert!((limit_degrees(angle) - expected).abs() < f64::EPSILON);
+                }
+            }
+        }
     }
 
     #[test]

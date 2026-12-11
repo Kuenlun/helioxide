@@ -6,6 +6,7 @@
 //! Section 3.2, equations 9 to 11, Table A4.2.
 
 use crate::helper::limit_degrees;
+use crate::periodic::{LANES, cosine, multiply_add};
 use tables::{B_TERMS, L_TERMS, R_TERMS};
 
 /// Earth heliocentric longitude `L` (degrees), wrapped into `[0°, 360°)`.
@@ -30,9 +31,20 @@ pub fn earth_radius_vector(jme: f64) -> f64 {
 #[inline]
 #[must_use]
 fn periodic_subseries_sum(rows: &[[f64; 3]], jme: f64) -> f64 {
-    rows.iter()
-        .map(|&[a, b, c]| a * c.mul_add(jme, b).cos())
-        .sum()
+    let term = |[a, b, c]: [f64; 3]| a * cosine(multiply_add(c, jme, b));
+    // Only the cosine evaluations are independent. Sum in table order
+    // to retain the low bits of L1 in the worked example.
+    let (blocks, tail) = rows.as_chunks::<LANES>();
+    let mut sum = 0.0_f64;
+    for block in blocks {
+        for value in block.map(term) {
+            sum += value;
+        }
+    }
+    tail.iter()
+        .copied()
+        .map(term)
+        .fold(sum, |sum, value| sum + value)
 }
 
 /// `(S₀ + S₁·JME + … + Sₙ·JMEⁿ) / 10⁸` via Horner, equations 10 and 11.
@@ -355,6 +367,25 @@ mod tests {
                 expected,
                 &format!("R{k}"),
             );
+        }
+    }
+
+    #[test]
+    fn periodic_sums_match_direct_cosines_over_the_spa_calendar() {
+        for rows in L_TERMS.iter().chain(&B_TERMS).chain(&R_TERMS) {
+            let scale: f64 = rows.iter().map(|row| row[0]).sum();
+            for step in -4_001_i32..=4_001_i32 {
+                let jme = f64::from(step) / 1000.0_f64;
+                let direct: f64 = rows
+                    .iter()
+                    .map(|&[a, b, c]| a * c.mul_add(jme, b).cos())
+                    .sum();
+                let actual = periodic_subseries_sum(rows, jme);
+                assert!(
+                    (actual - direct).abs() <= scale * 2e-10_f64,
+                    "JME {jme}: {actual} vs {direct}"
+                );
+            }
         }
     }
 

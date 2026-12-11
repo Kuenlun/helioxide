@@ -47,37 +47,15 @@ pub fn geocentric_declination(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::{geocentric_declination, geocentric_right_ascension};
-    use crate::apparent::{aberration_correction, apparent_sun_longitude};
-    use crate::geocentric::{geocentric_latitude, geocentric_longitude};
-    use crate::heliocentric::{
-        earth_heliocentric_latitude, earth_heliocentric_longitude, earth_radius_vector,
-    };
-    use crate::nutation::nutation_in_longitude_and_obliquity;
-    use crate::obliquity::true_obliquity_of_ecliptic;
-    use crate::test_fixtures::{reference_jce, reference_jme};
-
-    fn reference_lambda_beta_epsilon() -> (f64, f64, f64) {
-        let jme = reference_jme();
-        let theta = geocentric_longitude(earth_heliocentric_longitude(jme));
-        let beta = geocentric_latitude(earth_heliocentric_latitude(jme));
-        let (delta_psi, delta_epsilon) = nutation_in_longitude_and_obliquity(reference_jce());
-        let epsilon = true_obliquity_of_ecliptic(jme, delta_epsilon);
-        let delta_tau = aberration_correction(earth_radius_vector(jme));
-        let lambda = apparent_sun_longitude(theta, delta_psi, delta_tau);
-        (lambda, beta, epsilon)
-    }
+    use crate::test_fixtures::TRUE_OBLIQUITY;
 
     #[test]
-    fn geocentric_right_ascension_matches_table_a5_1() {
-        let (lambda, beta, epsilon) = reference_lambda_beta_epsilon();
-        let alpha = geocentric_right_ascension(lambda, beta, epsilon);
+    fn geocentric_coordinates_match_table_a5_1() {
+        let lambda = 204.008_551_928_1_f64;
+        let beta = 0.000_101_121_9_f64;
+        let alpha = geocentric_right_ascension(lambda, beta, TRUE_OBLIQUITY);
+        let delta = geocentric_declination(lambda, beta, TRUE_OBLIQUITY);
         assert!((alpha - 202.227_41).abs() < 1e-4_f64);
-    }
-
-    #[test]
-    fn geocentric_declination_matches_table_a5_1() {
-        let (lambda, beta, epsilon) = reference_lambda_beta_epsilon();
-        let delta = geocentric_declination(lambda, beta, epsilon);
         assert!((delta - -9.314_34).abs() < 1e-4_f64);
     }
 

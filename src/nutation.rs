@@ -3,12 +3,8 @@
 // Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
 
 //! Nutation in longitude (`Δψ`) and obliquity (`Δε`). Section 3.4.
-//!
-//! Both quantities share the five fundamental angles `X₀..X₄` (equations 15
-//! to 19) and the per-row argument `Σⱼ Xⱼ · Yᵢⱼ` of Table A4.3, so emitting
-//! them together folds equations 22 and 23 into a single sweep with one
-//! `sin_cos` per row.
 
+use crate::periodic::{LANES, Lanes, cosine_degrees, mul_add};
 use tables::{TABLE_A4_3, X_POLYNOMIALS};
 
 /// One Table A4.3 row: `(Y, [a, b, c, d])` with the coefficients in
@@ -19,27 +15,74 @@ type NutationTerm = ([i8; 5], [f64; 4]);
 /// `(Δψ, Δε)` in degrees. Equations 15 to 23.
 #[must_use]
 pub fn nutation_in_longitude_and_obliquity(jce: f64) -> (f64, f64) {
-    let x = fundamental_arguments(jce);
+    (evaluate(&LONGITUDE, jce), evaluate(&OBLIQUITY, jce))
+}
 
-    let (psi, epsilon) =
-        TABLE_A4_3
-            .iter()
-            .fold((0.0_f64, 0.0_f64), |(psi, epsilon), &(y, [a, b, c, d])| {
-                let argument = x
-                    .iter()
-                    .zip(y.iter())
-                    .map(|(&xj, &yj)| xj * f64::from(yj))
-                    .sum::<f64>()
-                    .to_radians();
-                let (sin_argument, cos_argument) = argument.sin_cos();
-                (
-                    b.mul_add(jce, a).mul_add(sin_argument, psi),
-                    d.mul_add(jce, c).mul_add(cos_argument, epsilon),
-                )
-            });
+#[derive(Clone, Copy)]
+struct Block {
+    angle: [Lanes; 4],
+    amplitude: [Lanes; 2],
+}
 
-    // `1° = 36_000_000 × 0.0001"`.
-    (psi / 36_000_000.0, epsilon / 36_000_000.0)
+fn evaluate(terms: &[Block], jce: f64) -> f64 {
+    let mut sums = [0.0_f64; LANES];
+    let time = [jce; LANES];
+    for block in terms {
+        let [c0, c1, c2, c3] = block.angle;
+        let [a, b] = block.amplitude;
+        let angles = mul_add(mul_add(mul_add(c3, time, c2), time, c1), time, c0);
+        sums = mul_add(mul_add(b, time, a), angles.map(cosine_degrees), sums);
+    }
+    sums.into_iter().sum::<f64>() / 36_000_000.0
+}
+
+const LONGITUDE: [Block; TABLE_A4_3.len().div_ceil(LANES)] = terms(true);
+const OBLIQUITY: [Block; OBLIQUITY_TERMS.div_ceil(LANES)] = terms(false);
+// Only 38 of the 63 rows in Table A4.3 have nonzero obliquity weights.
+const OBLIQUITY_TERMS: usize = 38;
+
+// Each argument is a linear combination of five cubics in JCE. Combine
+// their coefficients once, and use sin(x) = cos(x − 90°) for longitude.
+// Zero weights pad the final block without changing either sum.
+#[expect(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    reason = "Const evaluation checks the table indices and counters. Each i8 multiplier converts exactly to f64."
+)]
+const fn terms<const N: usize>(longitude: bool) -> [Block; N] {
+    let mut result = [Block {
+        angle: [[0.0_f64; LANES]; 4],
+        amplitude: [[0.0_f64; LANES]; 2],
+    }; N];
+    let mut row = 0;
+    let mut target = 0;
+    while row < TABLE_A4_3.len() {
+        let (multipliers, [a, b, c, d]) = TABLE_A4_3[row];
+        let [base, rate] = if longitude { [a, b] } else { [c, d] };
+        if base.abs() + rate.abs() > 0.0_f64 {
+            let block = &mut result[target / LANES];
+            let lane = target % LANES;
+            let mut power = 0;
+            while power < block.angle.len() {
+                let mut argument = 0;
+                while argument < multipliers.len() {
+                    block.angle[power][lane] +=
+                        (multipliers[argument] as f64) * X_POLYNOMIALS[argument][power];
+                    argument += 1;
+                }
+                power += 1;
+            }
+            if longitude {
+                block.angle[0][lane] -= 90.0_f64;
+            }
+            block.amplitude[0][lane] = base;
+            block.amplitude[1][lane] = rate;
+            target += 1;
+        }
+        row += 1;
+    }
+    result
 }
 
 /// Fundamental angles `[X₀, X₁, X₂, X₃, X₄]` (degrees, not wrapped to
@@ -167,33 +210,48 @@ mod tests {
     }
 
     #[test]
-    fn fundamental_arguments_evaluate_horner_consistently() {
-        let jce = reference_jce();
-        let [x0, x1, x2, x3, x4] = fundamental_arguments(jce);
-        let expected = |c: [f64; 4]| -> f64 {
-            c[3].mul_add(jce, c[2])
-                .mul_add(jce, c[1])
-                .mul_add(jce, c[0])
-        };
-        assert!(
-            (x0 - expected([297.85036, 445_267.111_480, -0.001_914_2, 1.0 / 189_474.0])).abs()
-                < 1e-9_f64
-        );
-        assert!(
-            (x1 - expected([357.52772, 35_999.050_340, -0.000_160_3, -1.0 / 300_000.0])).abs()
-                < 1e-9_f64
-        );
-        assert!(
-            (x2 - expected([134.96298, 477_198.867_398, 0.008_697_2, 1.0 / 56_250.0])).abs()
-                < 1e-9_f64
-        );
-        assert!(
-            (x3 - expected([93.27191, 483_202.017_538, -0.003_682_5, 1.0 / 327_270.0])).abs()
-                < 1e-9_f64
-        );
-        assert!(
-            (x4 - expected([125.04452, -1_934.136_261, 0.002_070_8, 1.0 / 450_000.0])).abs()
-                < 1e-9_f64
-        );
+    fn packed_weights_follow_the_nonzero_rows_in_table_a4_3() {
+        for longitude in [true, false] {
+            let blocks = super::terms::<{ super::LONGITUDE.len() }>(longitude);
+            let mut weights = blocks.iter().flat_map(|block| {
+                let [base, rate] = block.amplitude;
+                base.into_iter().zip(rate)
+            });
+            for &(_, [a, b, c, d]) in super::TABLE_A4_3 {
+                let pair = if longitude { (a, b) } else { (c, d) };
+                if pair.0 != 0.0_f64 || pair.1 != 0.0_f64 {
+                    assert_eq!(weights.next(), Some(pair));
+                }
+            }
+            assert!(weights.all(|(base, rate)| base == 0.0_f64 && rate == 0.0_f64));
+        }
+    }
+
+    #[test]
+    fn nutation_matches_direct_sums_over_the_spa_calendar() {
+        for step in -4_001_i32..=4_001_i32 {
+            let jce = f64::from(step) / 100.0_f64;
+            let x = fundamental_arguments(jce);
+            let (mut psi, mut epsilon) = (0.0_f64, 0.0_f64);
+            for &(multipliers, [a, b, c, d]) in super::TABLE_A4_3 {
+                let angle: f64 = x
+                    .iter()
+                    .zip(multipliers)
+                    .map(|(angle, weight)| angle * f64::from(weight))
+                    .sum();
+                let (sin, cos) = angle.to_radians().sin_cos();
+                psi = b.mul_add(jce, a).mul_add(sin, psi);
+                epsilon = d.mul_add(jce, c).mul_add(cos, epsilon);
+            }
+            let (longitude, obliquity) = nutation_in_longitude_and_obliquity(jce);
+            assert!(
+                (longitude - psi / 36_000_000.0).abs() < 1e-12_f64,
+                "JCE {jce}"
+            );
+            assert!(
+                (obliquity - epsilon / 36_000_000.0).abs() < 1e-12_f64,
+                "JCE {jce}"
+            );
+        }
     }
 }

@@ -45,10 +45,13 @@ pub fn topocentric_equatorial_coordinates(
     observer_latitude: f64,
     observer_elevation: f64,
 ) -> TopocentricEquatorialCoordinates {
-    // Equations 34 to 36: geodetic-to-geocentric reduction.
     let phi_rad = observer_latitude.to_radians();
     let (sin_phi, cos_phi) = phi_rad.sin_cos();
-    let (sin_u, cos_u) = (EARTH_POLAR_RADIUS_FACTOR * phi_rad.tan()).atan().sin_cos();
+    // Normalizing (cos φ, k sin φ) gives (cos u, sin u) directly
+    // because tan u = k tan φ in equation 34.
+    let polar = EARTH_POLAR_RADIUS_FACTOR * sin_phi;
+    let norm = polar.mul_add(polar, cos_phi * cos_phi).sqrt();
+    let (sin_u, cos_u) = (polar / norm, cos_phi / norm);
     let elevation_normalised = observer_elevation / EARTH_EQUATORIAL_RADIUS_METRES;
     let x = elevation_normalised.mul_add(cos_phi, cos_u);
     let y = elevation_normalised.mul_add(sin_phi, EARTH_POLAR_RADIUS_FACTOR * sin_u);
@@ -81,69 +84,22 @@ mod tests {
         EARTH_EQUATORIAL_RADIUS_METRES, SOLAR_HORIZONTAL_PARALLAX_AT_UNIT_DISTANCE_ARCSECONDS,
         equatorial_horizontal_parallax, topocentric_equatorial_coordinates,
     };
-    use crate::apparent::{aberration_correction, apparent_sun_longitude};
-    use crate::equatorial::{geocentric_declination, geocentric_right_ascension};
-    use crate::geocentric::{geocentric_latitude, geocentric_longitude};
-    use crate::heliocentric::{
-        earth_heliocentric_latitude, earth_heliocentric_longitude, earth_radius_vector,
-    };
-    use crate::hour_angle::observer_local_hour_angle;
-    use crate::nutation::nutation_in_longitude_and_obliquity;
-    use crate::obliquity::true_obliquity_of_ecliptic;
-    use crate::sidereal::{apparent_sidereal_time, mean_sidereal_time};
     use crate::test_fixtures::{
-        REFERENCE_ELEVATION_METRES, REFERENCE_LATITUDE_DEGREES, REFERENCE_LONGITUDE_DEGREES,
-        reference_jce, reference_jd, reference_jme,
+        GEOCENTRIC_RIGHT_ASCENSION, LOCAL_HOUR_ANGLE, REFERENCE_ELEVATION_METRES,
+        REFERENCE_LATITUDE_DEGREES,
     };
-
-    fn reference_alpha_delta_h_xi() -> (f64, f64, f64, f64) {
-        let jd = reference_jd();
-        let jce = reference_jce();
-        let jme = reference_jme();
-
-        let (delta_psi, delta_epsilon) = nutation_in_longitude_and_obliquity(jce);
-        let epsilon = true_obliquity_of_ecliptic(jme, delta_epsilon);
-        let nu = apparent_sidereal_time(mean_sidereal_time(jd), delta_psi, epsilon);
-
-        let theta = geocentric_longitude(earth_heliocentric_longitude(jme));
-        let beta = geocentric_latitude(earth_heliocentric_latitude(jme));
-        let r = earth_radius_vector(jme);
-        let delta_tau = aberration_correction(r);
-        let lambda = apparent_sun_longitude(theta, delta_psi, delta_tau);
-
-        let alpha = geocentric_right_ascension(lambda, beta, epsilon);
-        let delta = geocentric_declination(lambda, beta, epsilon);
-        let h = observer_local_hour_angle(nu, REFERENCE_LONGITUDE_DEGREES, alpha);
-        let xi = equatorial_horizontal_parallax(r);
-
-        (alpha, delta, h, xi)
-    }
 
     #[test]
-    fn topocentric_right_ascension_matches_table_a5_1() {
-        let (alpha, delta, h, xi) = reference_alpha_delta_h_xi();
+    fn topocentric_coordinates_match_table_a5_1() {
         let coords = topocentric_equatorial_coordinates(
-            alpha,
-            delta,
-            h,
-            xi,
+            GEOCENTRIC_RIGHT_ASCENSION,
+            -9.314_34,
+            LOCAL_HOUR_ANGLE,
+            equatorial_horizontal_parallax(0.996_542_297_4),
             REFERENCE_LATITUDE_DEGREES,
             REFERENCE_ELEVATION_METRES,
         );
         assert!((coords.right_ascension - 202.227_04).abs() < 1e-4_f64);
-    }
-
-    #[test]
-    fn topocentric_declination_matches_table_a5_1() {
-        let (alpha, delta, h, xi) = reference_alpha_delta_h_xi();
-        let coords = topocentric_equatorial_coordinates(
-            alpha,
-            delta,
-            h,
-            xi,
-            REFERENCE_LATITUDE_DEGREES,
-            REFERENCE_ELEVATION_METRES,
-        );
         assert!((coords.declination - -9.316_179).abs() < 1e-4_f64);
     }
 

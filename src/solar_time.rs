@@ -10,9 +10,8 @@
 
 use core::fmt;
 
-use crate::time::{SpaTimeError, validate_spa_time};
-
-use crate::time::SECONDS_PER_DAY;
+use crate::helper::FULL_REVOLUTION_DEGREES;
+use crate::time::{SECONDS_PER_DAY, SpaTimeError, validate_spa_time};
 use jiff::{
     SignedDuration, ZonedDateTime,
     civil::{DateTime, Time},
@@ -20,12 +19,7 @@ use jiff::{
 };
 
 use crate::SpaDateTime;
-use crate::apparent::{aberration_correction, apparent_sun_longitude};
-use crate::equatorial::{geocentric_declination, geocentric_right_ascension};
-use crate::geocentric::{geocentric_latitude, geocentric_longitude};
-use crate::heliocentric::{
-    earth_heliocentric_latitude, earth_heliocentric_longitude, earth_radius_vector,
-};
+use crate::geocentric::Ephemeris;
 use crate::julian::{
     julian_day_utc, julian_ephemeris_century, julian_ephemeris_day, julian_ephemeris_millennium,
 };
@@ -45,14 +39,11 @@ pub const SUN_ELEVATION_AT_HORIZON_DEGREES: f64 =
 const EARTH_SIDEREAL_DAILY_ROTATION_DEGREES: f64 = 360.985_647;
 
 const HALF_REVOLUTION_DEGREES: f64 = 180.0;
-const FULL_REVOLUTION_DEGREES: f64 = 360.0;
 
 /// Threshold above which interpolation differences are treated as a `360°`
 /// wrap (step A.2.10). `2°` comfortably exceeds the diurnal motion of `α`
 /// (`≤ ~1°/day`) and `δ` (`≤ ~0.4°/day`).
 const INTERPOLATION_WRAP_THRESHOLD_DEGREES: f64 = 2.0;
-
-const J2000_EPOCH_JD: f64 = 2_451_545.0;
 
 /// `m₀ = (α₀ − σ − ν) / 360`, wrapped into `[0, 1)`. Equation A3.
 #[inline]
@@ -145,11 +136,38 @@ pub fn interpolate_three_day_value(
     value_plus_one_day: f64,
     delta_t_corrected_event_time: f64,
 ) -> f64 {
-    let a = wrap_interpolation_difference(value_zero_day - value_minus_one_day);
-    let b = wrap_interpolation_difference(value_plus_one_day - value_zero_day);
-    let c = b - a;
-    let n = delta_t_corrected_event_time;
-    c.mul_add(n, a + b).mul_add(n / 2.0, value_zero_day)
+    Interpolation::new(value_minus_one_day, value_zero_day, value_plus_one_day)
+        .value(delta_t_corrected_event_time)
+}
+
+// Equations A9 and A10 are quadratics. Both the value and the rate used
+// in Newton's method share the same first and second differences.
+struct Interpolation {
+    center: f64,
+    slope: f64,
+    curvature: f64,
+}
+
+impl Interpolation {
+    fn new(previous: f64, center: f64, next: f64) -> Self {
+        let before = wrap_interpolation_difference(center - previous);
+        let after = wrap_interpolation_difference(next - center);
+        Self {
+            center,
+            slope: (before + after) * 0.5,
+            curvature: after - before,
+        }
+    }
+
+    fn value(&self, x: f64) -> f64 {
+        self.curvature
+            .mul_add(x * 0.5, self.slope)
+            .mul_add(x, self.center)
+    }
+
+    fn rate(&self, x: f64) -> f64 {
+        self.curvature.mul_add(x, self.slope)
+    }
 }
 
 fn wrap_interpolation_difference(diff: f64) -> f64 {
@@ -169,7 +187,11 @@ pub fn event_local_hour_angle(
     interpolated_right_ascension: f64,
 ) -> f64 {
     let raw = sidereal_time_at_event + observer_longitude - interpolated_right_ascension;
-    let wrapped = raw.rem_euclid(FULL_REVOLUTION_DEGREES);
+    signed_hour_angle(raw)
+}
+
+fn signed_hour_angle(raw: f64) -> f64 {
+    let wrapped = crate::helper::limit_degrees(raw);
     if wrapped > HALF_REVOLUTION_DEGREES {
         wrapped - FULL_REVOLUTION_DEGREES
     } else {
@@ -297,14 +319,15 @@ impl SolarDay {
         let (alpha_plus, delta_plus) = right_ascension_and_declination(jde_0 + 1.5);
         let model = EventModel {
             sidereal: nu,
-            alpha: (alpha_minus, alpha_zero, alpha_plus),
-            delta: (delta_minus, delta_zero, delta_plus),
+            alpha: Interpolation::new(alpha_minus, alpha_zero, alpha_plus),
+            delta: Interpolation::new(delta_minus, delta_zero, delta_plus),
             latitude_sin_cos: observer.latitude().to_radians().sin_cos(),
             horizon_sine: SUN_ELEVATION_AT_HORIZON_DEGREES.to_radians().sin(),
             longitude: observer.longitude(),
         };
         let transit_event = model.transit();
-        let (sunrise_event, sunset_event) = model.horizon_events(transit_event.fraction_of_day);
+        let (sunrise_event, sunset_event) =
+            model.horizon_events(transit_event, observer.latitude());
 
         Self::from_events(
             utc_anchor,
@@ -404,6 +427,7 @@ const NEWTON_REFINEMENT_STEPS: usize = 6;
 const EVENT_TIME_TOLERANCE_DAYS: f64 = 0.000_125 / SECONDS_PER_DAY;
 /// Four A13 corrections reduce the transit residual below millisecond output precision.
 const TRANSIT_REFINEMENT_STEPS: usize = 4;
+const SEARCH_RADIUS: f64 = 0.75;
 const GOLDEN_SECTION_RATIO: f64 = 0.618_033_988_749_894_9;
 
 #[derive(Debug, Clone, Copy)]
@@ -415,30 +439,24 @@ struct RefinedEvent {
 
 struct EventModel {
     sidereal: f64,
-    alpha: (f64, f64, f64),
-    delta: (f64, f64, f64),
+    alpha: Interpolation,
+    delta: Interpolation,
     latitude_sin_cos: (f64, f64),
     horizon_sine: f64,
     longitude: f64,
 }
 
 impl EventModel {
+    fn hour_angle(&self, fraction: f64) -> f64 {
+        sidereal_time_at_event(self.sidereal, fraction) + self.longitude
+            - self.alpha.value(fraction - 0.5)
+    }
+
     fn coordinates_at(&self, fraction: f64) -> RefinedEvent {
-        let offset_from_midday = fraction - 0.5_f64;
-        let (alpha_minus, alpha_zero, alpha_plus) = self.alpha;
-        let (delta_minus, delta_zero, delta_plus) = self.delta;
-        let right_ascension =
-            interpolate_three_day_value(alpha_minus, alpha_zero, alpha_plus, offset_from_midday);
-        let declination =
-            interpolate_three_day_value(delta_minus, delta_zero, delta_plus, offset_from_midday);
         RefinedEvent {
             fraction_of_day: fraction,
-            local_hour_angle: event_local_hour_angle(
-                sidereal_time_at_event(self.sidereal, fraction),
-                self.longitude,
-                right_ascension,
-            ),
-            interpolated_declination: declination,
+            local_hour_angle: signed_hour_angle(self.hour_angle(fraction)),
+            interpolated_declination: self.delta.value(fraction - 0.5),
         }
     }
 
@@ -453,15 +471,13 @@ impl EventModel {
     // The derivative of sin(altitude) has the same sign as the altitude rate.
     #[inline]
     fn altitude_sine_and_rate_at(&self, fraction: f64) -> (f64, f64) {
-        let event = self.coordinates_at(fraction);
-        let (sin_phi, cos_phi) = self.latitude_sin_cos;
-        let (sin_delta, cos_delta) = event.interpolated_declination.to_radians().sin_cos();
-        let (sin_hour, cos_hour) = event.local_hour_angle.to_radians().sin_cos();
         let offset = fraction - 0.5_f64;
-        let declination_rate = interpolation_rate(self.delta, offset).to_radians();
-        let hour_rate = (EARTH_SIDEREAL_DAILY_ROTATION_DEGREES
-            - interpolation_rate(self.alpha, offset))
-        .to_radians();
+        let (sin_phi, cos_phi) = self.latitude_sin_cos;
+        let (sin_delta, cos_delta) = self.delta.value(offset).to_radians().sin_cos();
+        let (sin_hour, cos_hour) = self.hour_angle(fraction).to_radians().sin_cos();
+        let declination_rate = self.delta.rate(offset).to_radians();
+        let hour_rate =
+            (EARTH_SIDEREAL_DAILY_ROTATION_DEGREES - self.alpha.rate(offset)).to_radians();
         let altitude_sine = (cos_phi * cos_delta).mul_add(cos_hour, sin_phi * sin_delta);
         let rate = (cos_phi * cos_delta * sin_hour).mul_add(
             -hour_rate,
@@ -471,17 +487,33 @@ impl EventModel {
     }
 
     fn transit(&self) -> RefinedEvent {
-        let (minus, zero, plus) = self.alpha;
-        let right_ascension = interpolate_three_day_value(minus, zero, plus, -0.5_f64);
+        let right_ascension = self.alpha.value(-0.5);
         let mut fraction =
             approximate_sun_transit_time(right_ascension, self.longitude, self.sidereal);
         for _ in 0..TRANSIT_REFINEMENT_STEPS {
-            fraction = sun_transit_time(fraction, self.coordinates_at(fraction).local_hour_angle);
+            fraction = sun_transit_time(fraction, signed_hour_angle(self.hour_angle(fraction)));
         }
         self.coordinates_at(fraction)
     }
 
-    fn horizon_events(&self, transit: f64) -> (Option<RefinedEvent>, Option<RefinedEvent>) {
+    fn horizon_events(
+        &self,
+        noon: RefinedEvent,
+        latitude: f64,
+    ) -> (Option<RefinedEvent>, Option<RefinedEvent>) {
+        let transit = noon.fraction_of_day;
+        // Bound declination over the whole search interval using the
+        // quadratic at transit. A polar day or night needs no extrema search.
+        let drift = self.delta.curvature.abs().mul_add(
+            0.5_f64 * SEARCH_RADIUS * SEARCH_RADIUS,
+            self.delta.rate(transit - 0.5).abs() * SEARCH_RADIUS,
+        );
+        let highest = 90.0_f64 - (latitude - noon.interpolated_declination).abs() + drift;
+        let lowest = (latitude + noon.interpolated_declination).abs() - 90.0_f64 - drift;
+        if highest < SUN_ELEVATION_AT_HORIZON_DEGREES || lowest > SUN_ELEVATION_AT_HORIZON_DEGREES {
+            return (None, None);
+        }
+
         let lower = transit - 0.5_f64;
         let upper = transit + 0.5_f64;
         let horizon = self.horizon_sine;
@@ -490,50 +522,53 @@ impl EventModel {
             && self.altitude_sine_at(upper) < horizon
         {
             return (
-                self.crossing(lower, transit, true),
-                self.crossing(transit, upper, false),
+                Some(self.refine_crossing(lower, transit, true)),
+                Some(self.refine_crossing(transit, upper, false)),
             );
         }
 
         // Close to a pole the seasonal motion can dominate the daily rotation.
         let morning_rate = self.altitude_rate_at(transit - 0.25_f64);
         let evening_rate = self.altitude_rate_at(transit + 0.25_f64);
-        if morning_rate > 0.0_f64 && evening_rate > 0.0_f64 {
-            return (self.crossing(lower, upper, true), None);
-        }
-        if morning_rate < 0.0_f64 && evening_rate < 0.0_f64 {
-            return (None, self.crossing(lower, upper, false));
+        if morning_rate * evening_rate > 0.0_f64 {
+            return if morning_rate > 0.0_f64 {
+                (self.crossing(lower, upper, true), None)
+            } else {
+                (None, self.crossing(lower, upper, false))
+            };
         }
 
         // Near a grazing horizon, actual extrema drift away from meridian
         // crossings. Find them before bracketing either event independently.
-        let minimum_before = self.extremum(transit - 0.75_f64, transit - 0.25_f64, false);
+        let minimum_before = self.extremum(transit - SEARCH_RADIUS, transit - 0.25_f64, false);
         let maximum = self.extremum(transit - 0.25_f64, transit + 0.25_f64, true);
-        let minimum_after = self.extremum(transit + 0.25_f64, transit + 0.75_f64, false);
+        let minimum_after = self.extremum(transit + 0.25_f64, transit + SEARCH_RADIUS, false);
         (
             self.crossing(minimum_before, maximum, true),
             self.crossing(maximum, minimum_after, false),
         )
     }
 
-    fn crossing(&self, mut lower: f64, mut upper: f64, rising: bool) -> Option<RefinedEvent> {
+    fn crossing(&self, lower: f64, upper: f64, rising: bool) -> Option<RefinedEvent> {
         let lower_height = self.altitude_sine_at(lower) - self.horizon_sine;
         let upper_height = self.altitude_sine_at(upper) - self.horizon_sine;
         let brackets_rise = lower_height < 0.0_f64 && upper_height > 0.0_f64;
         let brackets_set = lower_height > 0.0_f64 && upper_height < 0.0_f64;
-        if !(if rising { brackets_rise } else { brackets_set }) {
-            return None;
-        }
+        let bracketed = if rising { brackets_rise } else { brackets_set };
+        bracketed.then(|| self.refine_crossing(lower, upper, rising))
+    }
+
+    fn refine_crossing(&self, mut lower: f64, mut upper: f64, rising: bool) -> RefinedEvent {
         let mut estimate = f64::midpoint(lower, upper);
         for _ in 0..NEWTON_REFINEMENT_STEPS {
             let (height, rate) = self.altitude_sine_and_rate_at(estimate);
             let residual = height - self.horizon_sine;
             if residual == 0.0_f64 {
-                return Some(self.coordinates_at(estimate));
+                return self.coordinates_at(estimate);
             }
             let candidate = estimate - residual / rate;
             if (candidate - estimate).abs() <= EVENT_TIME_TOLERANCE_DAYS {
-                return Some(self.coordinates_at(candidate.clamp(lower, upper)));
+                return self.coordinates_at(candidate.clamp(lower, upper));
             }
             if (height < self.horizon_sine) == rising {
                 lower = estimate;
@@ -552,7 +587,7 @@ impl EventModel {
                 upper = middle;
             }
         }
-        Some(self.coordinates_at(f64::midpoint(lower, upper)))
+        self.coordinates_at(f64::midpoint(lower, upper))
     }
 
     fn extremum(&self, mut lower: f64, mut upper: f64, maximum: bool) -> f64 {
@@ -579,13 +614,6 @@ impl EventModel {
     }
 }
 
-fn interpolation_rate((minus, zero, plus): (f64, f64, f64), offset: f64) -> f64 {
-    let previous_difference = wrap_interpolation_difference(zero - minus);
-    let next_difference = wrap_interpolation_difference(plus - zero);
-    (next_difference - previous_difference)
-        .mul_add(offset, f64::midpoint(previous_difference, next_difference))
-}
-
 // The earlier instant chooses the first midnight in a fold and applies
 // the post-transition offset when the clock skips midnight.
 fn local_civil_day_anchor(datetime: &ZonedDateTime) -> Option<DateTime> {
@@ -601,24 +629,8 @@ fn local_civil_day_anchor(datetime: &ZonedDateTime) -> Option<DateTime> {
 
 /// `(α, δ)` (degrees) at the given Julian Ephemeris Day.
 fn right_ascension_and_declination(julian_ephemeris_day: f64) -> (f64, f64) {
-    let jce = (julian_ephemeris_day - J2000_EPOCH_JD) / 36_525.0_f64;
-    let jme = jce / 10.0_f64;
-
-    let l = earth_heliocentric_longitude(jme);
-    let b = earth_heliocentric_latitude(jme);
-    let r = earth_radius_vector(jme);
-
-    let theta = geocentric_longitude(l);
-    let beta = geocentric_latitude(b);
-
-    let (delta_psi, delta_epsilon) = nutation_in_longitude_and_obliquity(jce);
-    let epsilon = true_obliquity_of_ecliptic(jme, delta_epsilon);
-    let delta_tau = aberration_correction(r);
-    let lambda = apparent_sun_longitude(theta, delta_psi, delta_tau);
-
-    let alpha = geocentric_right_ascension(lambda, beta, epsilon);
-    let delta = geocentric_declination(lambda, beta, epsilon);
-    (alpha, delta)
+    let sun = Ephemeris::at(julian_ephemeris_century(julian_ephemeris_day));
+    (sun.right_ascension, sun.declination)
 }
 
 #[cfg(test)]
@@ -633,10 +645,9 @@ mod tests {
         wrap_interpolation_difference,
     };
     use crate::spa::Observer;
-    use crate::test_fixtures::utc;
     use crate::test_fixtures::{
-        REFERENCE_ELEVATION_METRES, REFERENCE_LATITUDE_DEGREES, REFERENCE_LONGITUDE_DEGREES,
-        REFERENCE_PRESSURE_MILLIBARS, REFERENCE_TEMPERATURE_CELSIUS,
+        REFERENCE_DELTA_T_SECONDS, assert_display_errors, reference_datetime, reference_observer,
+        utc,
     };
     use crate::{SpaDateTime, julian};
     use jiff::{
@@ -645,40 +656,6 @@ mod tests {
         tz::{Offset, TimeZone},
     };
 
-    const REFERENCE_DELTA_T_SECONDS: f64 = 67.0;
-
-    /// `fmt::Write` sink that fails once a fixed byte budget is exhausted.
-    struct FailingWriter {
-        remaining: usize,
-    }
-
-    impl core::fmt::Write for FailingWriter {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            if s.len() > self.remaining {
-                self.remaining = 0;
-                Err(core::fmt::Error)
-            } else {
-                self.remaining = self.remaining.saturating_sub(s.len());
-                Ok(())
-            }
-        }
-    }
-
-    fn reference_observer() -> Observer {
-        Observer::try_new(
-            REFERENCE_LATITUDE_DEGREES,
-            REFERENCE_LONGITUDE_DEGREES,
-            REFERENCE_ELEVATION_METRES,
-            REFERENCE_PRESSURE_MILLIBARS,
-            REFERENCE_TEMPERATURE_CELSIUS,
-        )
-        .unwrap()
-    }
-
-    fn reference_datetime() -> SpaDateTime {
-        SpaDateTime::new(utc(2003, 10, 17, 19, 30, 30))
-    }
-
     fn reference_solar_day() -> SolarDay {
         SolarDay::compute_with_delta_t(
             &reference_datetime(),
@@ -686,6 +663,52 @@ mod tests {
             reference_observer(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn appendix_a2_reproduces_the_wrapped_ut_times_in_table_a5_1() {
+        let midnight = SpaDateTime::new(utc(2003, 10, 17, 0, 0, 0));
+        let site = reference_observer();
+        let sun =
+            crate::SolarPosition::compute_with_delta_t(&midnight, REFERENCE_DELTA_T_SECONDS, site)
+                .unwrap();
+        let jd = sun.julian_day;
+        let [(a0, d0), (a1, d1), (a2, d2)] =
+            [jd - 1.0_f64, jd, jd + 1.0_f64].map(right_ascension_and_declination);
+        let sidereal = sun.apparent_sidereal_time;
+        let horizon = -0.8333_f64; // Rounded as in equation A4.
+        let noon = approximate_sun_transit_time(a1, site.longitude(), sidereal);
+        let arc = sunrise_sunset_local_hour_angle(site.latitude(), d1, horizon).unwrap();
+        let coordinates = |fraction| {
+            let time = delta_t_corrected_event_time(fraction, REFERENCE_DELTA_T_SECONDS);
+            let alpha = interpolate_three_day_value(a0, a1, a2, time);
+            let delta = interpolate_three_day_value(d0, d1, d2, time);
+            let angle = event_local_hour_angle(
+                sidereal_time_at_event(sidereal, fraction),
+                site.longitude(),
+                alpha,
+            );
+            (angle, delta)
+        };
+        let crossing = |fraction| {
+            let (angle, delta) = coordinates(fraction);
+            let altitude = sun_altitude_at_event(site.latitude(), delta, angle);
+            sunrise_or_sunset_time(fraction, altitude, horizon, delta, site.latitude(), angle)
+        };
+        let transit = sun_transit_time(noon, coordinates(noon).0);
+        let rise = crossing(approximate_sunrise_time(noon, arc));
+        let set = crossing(approximate_sunset_time(noon, arc));
+        // Compare seconds since midnight against both the printed table and
+        // NREL's calculation with the same rounded horizon as equation A4.
+        for (fraction, printed, reference) in [
+            (transit, 67_564.97_f64, 67_564.962_106_f64),
+            (rise, 47_563.46_f64, 47_563.462_091_f64),
+            (set, 1_219.19_f64, 1_219.177_212_f64),
+        ] {
+            let actual = fraction * crate::time::SECONDS_PER_DAY;
+            assert!((actual - reference).abs() < 1e-6_f64);
+            assert!((actual - printed).abs() < 0.02_f64);
+        }
     }
 
     #[test]
@@ -1111,51 +1134,20 @@ mod tests {
 
     #[test]
     fn solar_day_display_propagates_writer_errors() {
-        let transit = utc(2026, 6, 21, 12, 0, 0);
-        let configurations = [
-            SolarDay {
-                transit: transit.clone(),
-                sunrise: Some(&transit - SignedDuration::from_hours(6)),
-                sunset: Some(&transit + SignedDuration::from_hours(6)),
-                sun_transit_altitude: 65.0,
-                sunrise_hour_angle: Some(-90.0_f64),
-                sunset_hour_angle: Some(90.0_f64),
-            },
-            SolarDay {
-                transit: transit.clone(),
-                sunrise: None,
-                sunset: Some(&transit + SignedDuration::from_hours(6)),
-                sun_transit_altitude: 65.0,
-                sunrise_hour_angle: None,
-                sunset_hour_angle: Some(90.0_f64),
-            },
-            SolarDay {
-                transit: transit.clone(),
-                sunrise: Some(&transit - SignedDuration::from_hours(6)),
-                sunset: None,
-                sun_transit_altitude: 65.0,
-                sunrise_hour_angle: Some(-90.0_f64),
-                sunset_hour_angle: None,
-            },
-            SolarDay {
-                transit,
-                sunrise: None,
-                sunset: None,
-                sun_transit_altitude: 65.0,
-                sunrise_hour_angle: None,
-                sunset_hour_angle: None,
-            },
-        ];
-
-        for day in &configurations {
-            let rendered = format!("{day}");
-            let total = rendered.len();
-            for budget in 0..total {
-                let mut writer = FailingWriter { remaining: budget };
-                assert!(core::fmt::Write::write_fmt(&mut writer, format_args!("{day}")).is_err());
+        let day = reference_solar_day();
+        for rise in [true, false] {
+            for set in [true, false] {
+                let mut sample = day.clone();
+                if !rise {
+                    sample.sunrise = None;
+                    sample.sunrise_hour_angle = None;
+                }
+                if !set {
+                    sample.sunset = None;
+                    sample.sunset_hour_angle = None;
+                }
+                assert_display_errors(&sample);
             }
-            let mut writer = FailingWriter { remaining: total };
-            assert!(core::fmt::Write::write_fmt(&mut writer, format_args!("{day}")).is_ok());
         }
     }
 

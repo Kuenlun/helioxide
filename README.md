@@ -43,7 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `SolarPosition::compute` and `SolarDay::compute` interpolate observed ΔT (TT minus UT1) and use the Espenak-Meeus polynomials outside the observation window. Use `compute_with_delta_t` for an explicit value. `SpaDateTime::try_new` accepts a DUT1 correction (UT1 minus UTC) in seconds. It defaults to zero in `SpaDateTime::new`.
 
-`SolarDay` selects the transit for the input's local date. It refines the horizon crossings from appendix A.2 on their actual dates, which can fall on adjacent days. Sunrise and sunset can each be absent near the poles. The calendar switches from Julian on October 4, 1582 to Gregorian on October 15, 1582.
+`SolarDay` selects the transit for the input's local date. It refines the horizon crossings from appendix A.2 on their actual dates, which can fall on adjacent days. For the example above, the wrapped time in table A5.1 is 00:20:19 UTC. The sunset after the selected transit occurs on October 18 at 00:18:52 UTC. Sunrise and sunset can each be absent near the poles. The calendar switches from Julian on October 4, 1582 to Gregorian on October 15, 1582.
 
 ## Migrating from 0.7
 
@@ -57,6 +57,8 @@ Run the local quality gate with the pinned toolchain.
 cargo install --git https://github.com/Kuenlun/lockpick --rev d611414b8676d5bf2b3b97ee4484a082b8749634 --locked lockpick
 lockpick
 ```
+
+Run `cargo bench --locked --bench spa` to measure position (`SPA_ZA`) and position with incidence and daily events (`SPA_ALL`). Each result is the median of nine samples over 4,096 prebuilt UTC inputs with ΔT fixed at 67 seconds. For a comparison with the NREL C implementation, use the same inputs, a horizon refraction of 0.5667°, and equivalent native CPU and link-time optimizations.
 
 ## License
 

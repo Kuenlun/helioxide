@@ -5,6 +5,61 @@
 //! Sun geocentric longitude (`Θ`) and latitude (`β`). Section 3.3.
 
 use crate::helper::limit_degrees;
+use crate::{apparent, equatorial, heliocentric, julian, nutation, obliquity};
+
+// Sections 3.2 to 3.10 depend only on ephemeris time. The daily solver
+// needs just the last two fields of the position calculation.
+pub(crate) struct Ephemeris {
+    pub(crate) longitude: f64,
+    pub(crate) latitude: f64,
+    pub(crate) radius: f64,
+    pub(crate) nutation_longitude: f64,
+    pub(crate) nutation_obliquity: f64,
+    pub(crate) mean_obliquity: f64,
+    pub(crate) true_obliquity: f64,
+    pub(crate) aberration: f64,
+    pub(crate) apparent_longitude: f64,
+    pub(crate) right_ascension: f64,
+    pub(crate) declination: f64,
+}
+
+impl Ephemeris {
+    #[inline]
+    pub(crate) fn at(century: f64) -> Self {
+        let millennium = julian::julian_ephemeris_millennium(century);
+        let longitude = heliocentric::earth_heliocentric_longitude(millennium);
+        let latitude = heliocentric::earth_heliocentric_latitude(millennium);
+        let radius = heliocentric::earth_radius_vector(millennium);
+        let (nutation_longitude, nutation_obliquity) =
+            nutation::nutation_in_longitude_and_obliquity(century);
+        let mean_obliquity = obliquity::mean_obliquity_of_ecliptic_arcseconds(millennium);
+        let true_obliquity = obliquity::corrected_obliquity(mean_obliquity, nutation_obliquity);
+        let aberration = apparent::aberration_correction(radius);
+        let apparent_longitude = apparent::apparent_sun_longitude(
+            geocentric_longitude(longitude),
+            nutation_longitude,
+            aberration,
+        );
+        let beta = geocentric_latitude(latitude);
+        let right_ascension =
+            equatorial::geocentric_right_ascension(apparent_longitude, beta, true_obliquity);
+        let declination =
+            equatorial::geocentric_declination(apparent_longitude, beta, true_obliquity);
+        Self {
+            longitude,
+            latitude,
+            radius,
+            nutation_longitude,
+            nutation_obliquity,
+            mean_obliquity,
+            true_obliquity,
+            aberration,
+            apparent_longitude,
+            right_ascension,
+            declination,
+        }
+    }
+}
 
 /// `Θ = L + 180°`, wrapped into `[0°, 360°)`. Equation 13.
 #[inline]
