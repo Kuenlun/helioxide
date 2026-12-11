@@ -5,7 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased](https://github.com/Kuenlun/helioxide/compare/v0.7.0...HEAD)
+## [Unreleased](https://github.com/Kuenlun/helioxide/compare/v0.8.0...HEAD)
+
+## [0.8.0](https://github.com/Kuenlun/helioxide/compare/v0.7.0...v0.8.0) - 2026-12-11
+
+### Added
+
+- Add `cargo bench --locked --bench spa` to measure solar position alone and with surface incidence and daily events over the same 4,096 inputs. ([#54](https://github.com/Kuenlun/helioxide/pull/54))
+
+### Changed
+
+- **Breaking:** Replace Chrono and chrono-tz with Jiff 1.1. Remove explicit time zone type arguments from `SpaDateTime`, `SolarDay` and solar calculations. Use `jiff::ZonedDateTime` for inputs and event times, and borrow it for `decimal_year` and the date-based ΔT helpers. ([#53](https://github.com/Kuenlun/helioxide/pull/53))
+- **Breaking:** Pass `&jiff::tz::TimeZone` to `calendar_date_from_julian_day`. It now returns `Option<jiff::ZonedDateTime>` and uses Jiff's narrower date range. Solar calculations still support UTC years -2000 through 6000. ([#53](https://github.com/Kuenlun/helioxide/pull/53))
+- **Breaking:** Format `SolarDay` event times and the executable's `Now:` line as Jiff zoned timestamps. Update parsers that read these lines. On minimal Linux systems, install `tzdata` so the executable can resolve `Europe/Madrid`. ([#53](https://github.com/Kuenlun/helioxide/pull/53))
+- Speed up solar position and daily event calculations by evaluating periodic terms four at a time and reusing interpolation coefficients during horizon searches. The heliocentric and nutation functions retain every term in the SPA tables and assume inputs within the SPA year range. ([#54](https://github.com/Kuenlun/helioxide/pull/54))
+- Extend observed ΔT through 2026-12-10 at 00:00 UTC with daily USNO measurements. Use polynomial estimates outside the observation window. ([#53](https://github.com/Kuenlun/helioxide/pull/53))
+
+### Fixed
+
+- Keep sunrise, transit and sunset on the correct dates when local midnight on March 1 falls on a Julian leap day in UTC, as in 1500 at UTC+02:00. ([#54](https://github.com/Kuenlun/helioxide/pull/54))
+- Restore CI checks on Windows runners without `unzip` and let Linux, macOS and Windows finish independently. ([#53](https://github.com/Kuenlun/helioxide/pull/53))
 
 ## [0.7.0](https://github.com/Kuenlun/helioxide/compare/v0.6.0...v0.7.0) - 2026-09-20
 
