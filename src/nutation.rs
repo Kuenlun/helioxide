@@ -3,8 +3,11 @@
 // Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
 
 //! Nutation in longitude (`Δψ`) and obliquity (`Δε`). Section 3.4.
+//!
+//! Use Julian ephemeris centuries (`jce`) within the SPA calendar (years
+//! −2000 to 6000). The periodic reduction assumes this range.
 
-use crate::periodic::{LANES, Lanes, cosine_degrees, mul_add};
+use crate::periodic::{LANES, Lanes, cosine_degrees, mul_add, multiply_add};
 use tables::{TABLE_A4_3, X_POLYNOMIALS};
 
 /// One Table A4.3 row: `(Y, [a, b, c, d])` with the coefficients in
@@ -36,10 +39,34 @@ fn evaluate(terms: &[Block], jce: f64) -> f64 {
     sums.into_iter().sum::<f64>() / 36_000_000.0
 }
 
-const LONGITUDE: [Block; TABLE_A4_3.len().div_ceil(LANES)] = terms(true);
-const OBLIQUITY: [Block; OBLIQUITY_TERMS.div_ceil(LANES)] = terms(false);
-// Only 38 of the 63 rows in Table A4.3 have nonzero obliquity weights.
-const OBLIQUITY_TERMS: usize = 38;
+const LONGITUDE: [Block; block_count(true)] = terms(true);
+const OBLIQUITY: [Block; block_count(false)] = terms(false);
+
+const fn weights([a, b, c, d]: [f64; 4], longitude: bool) -> Option<[f64; 2]> {
+    let pair = if longitude { [a, b] } else { [c, d] };
+    let [base, rate] = pair;
+    if base.abs() + rate.abs() > 0.0_f64 {
+        Some(pair)
+    } else {
+        None
+    }
+}
+
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "The count is bounded by the table length at compile time."
+)]
+const fn block_count(longitude: bool) -> usize {
+    let mut count = 0_usize;
+    let mut rows = TABLE_A4_3;
+    while let Some(((_, coefficients), tail)) = rows.split_first() {
+        if weights(*coefficients, longitude).is_some() {
+            count += 1;
+        }
+        rows = tail;
+    }
+    count.div_ceil(LANES)
+}
 
 // Each argument is a linear combination of five cubics in JCE. Combine
 // their coefficients once, and use sin(x) = cos(x − 90°) for longitude.
@@ -58,9 +85,8 @@ const fn terms<const N: usize>(longitude: bool) -> [Block; N] {
     let mut row = 0;
     let mut target = 0;
     while row < TABLE_A4_3.len() {
-        let (multipliers, [a, b, c, d]) = TABLE_A4_3[row];
-        let [base, rate] = if longitude { [a, b] } else { [c, d] };
-        if base.abs() + rate.abs() > 0.0_f64 {
+        let (multipliers, coefficients) = TABLE_A4_3[row];
+        if let Some([base, rate]) = weights(coefficients, longitude) {
             let block = &mut result[target / LANES];
             let lane = target % LANES;
             let mut power = 0;
@@ -91,7 +117,9 @@ const fn terms<const N: usize>(longitude: bool) -> [Block; N] {
 #[inline]
 #[must_use]
 pub fn fundamental_arguments(jce: f64) -> [f64; 5] {
-    X_POLYNOMIALS.map(|[c0, c1, c2, c3]| c3.mul_add(jce, c2).mul_add(jce, c1).mul_add(jce, c0))
+    X_POLYNOMIALS.map(|[c0, c1, c2, c3]| {
+        multiply_add(multiply_add(multiply_add(c3, jce, c2), jce, c1), jce, c0)
+    })
 }
 
 #[expect(
@@ -213,6 +241,7 @@ mod tests {
     fn packed_weights_follow_the_nonzero_rows_in_table_a4_3() {
         for longitude in [true, false] {
             let blocks = super::terms::<{ super::LONGITUDE.len() }>(longitude);
+            let mut active = 0_usize;
             let mut weights = blocks.iter().flat_map(|block| {
                 let [base, rate] = block.amplitude;
                 base.into_iter().zip(rate)
@@ -221,8 +250,10 @@ mod tests {
                 let pair = if longitude { (a, b) } else { (c, d) };
                 if pair.0 != 0.0_f64 || pair.1 != 0.0_f64 {
                     assert_eq!(weights.next(), Some(pair));
+                    active += 1;
                 }
             }
+            assert_eq!(super::block_count(longitude), active.div_ceil(super::LANES));
             assert!(weights.all(|(base, rate)| base == 0.0_f64 && rate == 0.0_f64));
         }
     }

@@ -17,7 +17,7 @@ pub fn mean_obliquity_of_ecliptic_arcseconds(jme: f64) -> f64 {
     MEAN_OBLIQUITY_COEFFICIENTS
         .iter()
         .rev()
-        .fold(0.0_f64, |acc, &c| acc.mul_add(u, c))
+        .fold(0.0_f64, |acc, &c| crate::periodic::multiply_add(acc, u, c))
 }
 
 /// True obliquity of the ecliptic `ε = ε₀ / 3600 + Δε` (degrees). Equation 25.

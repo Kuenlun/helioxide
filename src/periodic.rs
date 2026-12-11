@@ -35,8 +35,23 @@ pub(crate) fn mul_add(a: Lanes, b: Lanes, mut c: Lanes) -> Lanes {
 }
 
 #[inline]
+const fn nearest_turn(turns: f64) -> f64 {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
+    {
+        // SSE2 lacks packed rounding. Within ±2^51 this shift places the
+        // value where adjacent binary64 numbers are exactly one turn apart.
+        const SHIFT: f64 = 6_755_399_441_055_744.0;
+        (turns + SHIFT) - SHIFT
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(target_feature = "sse4.1"))))]
+    {
+        turns.round_ties_even()
+    }
+}
+
+#[inline]
 pub(crate) fn cosine_degrees(angle: f64) -> f64 {
-    let turns = (angle * (1.0 / 360.0)).round_ties_even();
+    let turns = nearest_turn(angle * (1.0 / 360.0));
     let reduced = multiply_add(-turns, 360.0, angle);
     sine((90.0_f64 - reduced.abs()).to_radians())
 }
@@ -65,11 +80,11 @@ fn sine(x: f64) -> f64 {
 
 #[inline]
 pub(crate) fn cosine(angle: f64) -> f64 {
-    // The high part has 32 significant bits. Multiplying it by the SPA
+    // The high part has 31 significant bits. Multiplying it by the SPA
     // turn count (under 103,000) is exact even without a fused operation.
     const TAU_HIGH: f64 = 6.283_185_306_936_502_5;
     const TAU_LOW: f64 = 2.430_840_202_602_477e-10;
-    let turns = (angle * TAU.recip()).round_ties_even();
+    let turns = nearest_turn(angle * TAU.recip());
     let reduced = multiply_add(-turns, TAU_LOW, multiply_add(-turns, TAU_HIGH, angle));
     sine(FRAC_PI_2 - reduced.abs())
 }

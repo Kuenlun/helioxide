@@ -17,10 +17,11 @@ pub fn geocentric_right_ascension(
 ) -> f64 {
     let (sin_lambda, cos_lambda) = apparent_sun_longitude.to_radians().sin_cos();
     let (sin_epsilon, cos_epsilon) = true_obliquity.to_radians().sin_cos();
-    let tan_beta = geocentric_latitude.to_radians().tan();
-
-    let numerator = sin_lambda.mul_add(cos_epsilon, -(tan_beta * sin_epsilon));
-    limit_degrees(numerator.atan2(cos_lambda).to_degrees())
+    let (sin_beta, cos_beta) = geocentric_latitude.to_radians().sin_cos();
+    // Scale both atan2 arguments by cos β to share the trigonometry
+    // with equation 31 and avoid a tangent at the ecliptic poles.
+    let numerator = (sin_lambda * cos_beta).mul_add(cos_epsilon, -(sin_beta * sin_epsilon));
+    limit_degrees(numerator.atan2(cos_lambda * cos_beta).to_degrees())
 }
 
 /// `δ = arcsin(sin β · cos ε + cos β · sin ε · sin λ)` (degrees, signed,
