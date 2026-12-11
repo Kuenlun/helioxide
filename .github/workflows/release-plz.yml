@@ -1,8 +1,7 @@
 name: Release-plz
 
 permissions:
-  pull-requests: write
-  contents: write
+  contents: read
 
 on:
   push:
@@ -11,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Build matrix only — skip release-plz, skip crates.io, skip asset upload"
+        description: "Build all release targets without publishing"
         type: boolean
-        default: false
+        default: true
 
 concurrency:
   group: release-plz-${{ github.ref }}
@@ -51,12 +50,16 @@ jobs:
       - name: Extract tag name
         id: extract-tag
         if: steps.release-plz.outputs.releases_created == 'true'
+        env:
+          RELEASES: ${{ steps.release-plz.outputs.releases }}
         run: |
-          TAG=$(echo '${{ steps.release-plz.outputs.releases }}' | jq -r '.[0].tag')
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          tag=$(jq -er '.[0].tag | select(type == "string" and length > 0)' <<< "$RELEASES")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   upload-assets:
     name: Upload Binaries (${{ matrix.target }})
+    permissions:
+      contents: write
     needs: release-plz
     if: >-
       ${{
@@ -92,59 +95,32 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
-      - name: Install Rust toolchain (dry-run)
-        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+      - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: nightly-2026-04-15
           targets: ${{ matrix.target }}
 
-      - name: Install musl tools (dry-run, x86_64-linux-musl)
-        if: >-
-          ${{ github.event_name == 'workflow_dispatch'
-              && inputs.dry_run
-              && matrix.target == 'x86_64-unknown-linux-musl' }}
+      - name: Install musl tools
+        if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Install cross (aarch64-linux-musl)
         if: matrix.target == 'aarch64-unknown-linux-musl'
-        uses: taiki-e/install-action@94c31af3204a9f15ab40b35ad084410b905bbc73 # v2.87.17
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cross@0.2.5
 
-      - name: Dry-run build (cross)
-        if: >-
-          ${{ github.event_name == 'workflow_dispatch'
-              && inputs.dry_run
-              && matrix.target == 'aarch64-unknown-linux-musl' }}
+      - name: Build without publishing
+        if: github.event_name == 'workflow_dispatch'
         shell: bash
         env:
+          BUILD_TOOL: ${{ matrix.target == 'aarch64-unknown-linux-musl' && 'cross' || 'cargo' }}
           RUSTFLAGS: ${{ matrix.rustflags }}
-        run: cross build --release --locked --target ${{ matrix.target }} --bin helioxide
-
-      - name: Dry-run build (cargo)
-        if: >-
-          ${{ github.event_name == 'workflow_dispatch'
-              && inputs.dry_run
-              && matrix.target != 'aarch64-unknown-linux-musl' }}
-        shell: bash
-        env:
-          RUSTFLAGS: ${{ matrix.rustflags }}
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin helioxide
-
-      - name: Install Rust toolchain (release)
-        if: github.event_name == 'push'
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: nightly-2026-04-15
-          targets: ${{ matrix.target }}
-
-      - name: Install musl tools (release, x86_64-linux-musl)
-        if: >-
-          ${{ github.event_name == 'push'
-              && matrix.target == 'x86_64-unknown-linux-musl' }}
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        run: '"$BUILD_TOOL" build --release --locked --target ${{ matrix.target }} --bin helioxide'
 
       - name: Upload binaries to release
         if: github.event_name == 'push'
