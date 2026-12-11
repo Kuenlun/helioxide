@@ -375,8 +375,9 @@ impl SolarPosition {
         delta_t: f64,
         observer: Observer,
     ) -> Result<Self, SpaTimeError> {
-        validate_spa_time(datetime, delta_t)?;
-        let jd = julian::julian_day(datetime);
+        let utc = datetime.utc();
+        validate_spa_time(utc, delta_t)?;
+        let jd = julian::julian_day_utc(utc, datetime.dut1());
         let jde = julian::julian_ephemeris_day(jd, delta_t);
         let jc = julian::julian_century(jd);
         let jce = julian::julian_ephemeris_century(jde);

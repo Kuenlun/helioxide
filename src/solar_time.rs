@@ -13,8 +13,8 @@ use core::fmt;
 use crate::helper::FULL_REVOLUTION_DEGREES;
 use crate::time::{SECONDS_PER_DAY, SpaTimeError, validate_spa_time};
 use jiff::{
-    SignedDuration, ZonedDateTime,
-    civil::{DateTime, Time},
+    SignedDuration, Timestamp, ZonedDateTime,
+    civil::Time,
     tz::{Offset, TimeZone},
 };
 
@@ -68,15 +68,23 @@ pub fn sunrise_sunset_local_hour_angle(
     geocentric_declination_at_0tt: f64,
     sun_horizon_elevation: f64,
 ) -> Option<f64> {
-    let (sin_phi, cos_phi) = observer_latitude.to_radians().sin_cos();
-    let (sin_delta, cos_delta) = geocentric_declination_at_0tt.to_radians().sin_cos();
-    let sin_h0 = sun_horizon_elevation.to_radians().sin();
-
-    let argument = (-sin_phi).mul_add(sin_delta, sin_h0) / (cos_phi * cos_delta);
+    let argument = horizon_angle_cosine(
+        observer_latitude.to_radians().sin_cos(),
+        geocentric_declination_at_0tt.to_radians().sin_cos(),
+        sun_horizon_elevation.to_radians().sin(),
+    );
     if !(-1.0_f64..=1.0_f64).contains(&argument) {
         return None;
     }
     Some(argument.acos().to_degrees())
+}
+
+fn horizon_angle_cosine(
+    (sin_phi, cos_phi): (f64, f64),
+    (sin_delta, cos_delta): (f64, f64),
+    horizon_sine: f64,
+) -> f64 {
+    (-sin_phi).mul_add(sin_delta, horizon_sine) / (cos_phi * cos_delta)
 }
 
 /// `m₁ = m₀ − H₀ / 360`, wrapped into `[0, 1)`. Equation A5.
@@ -300,11 +308,11 @@ impl SolarDay {
         delta_t_seconds: f64,
         observer: Observer,
     ) -> Result<Self, SpaTimeError> {
-        validate_spa_time(datetime, delta_t_seconds)?;
+        validate_spa_time(datetime.utc(), delta_t_seconds)?;
         let tz = datetime.datetime().time_zone();
         let utc_anchor =
             local_civil_day_anchor(datetime.datetime()).ok_or(SpaTimeError::EventOutOfRange)?;
-        let jd_0 = julian_day_utc(utc_anchor, datetime.dut1());
+        let jd_0 = utc_anchor.julian_day(datetime.dut1());
         let jde_0 = julian_ephemeris_day(jd_0, delta_t_seconds);
         let jce_0 = julian_ephemeris_century(jde_0);
         let jme_0 = julian_ephemeris_millennium(jce_0);
@@ -340,7 +348,7 @@ impl SolarDay {
     }
 
     fn from_events(
-        utc_anchor: DateTime,
+        utc_anchor: DayStart,
         timezone: &TimeZone,
         latitude: f64,
         transit_event: RefinedEvent,
@@ -371,29 +379,33 @@ impl SolarDay {
 }
 
 fn event_datetime(
-    utc_anchor: DateTime,
+    utc_anchor: DayStart,
     timezone: &TimeZone,
     fraction_of_day: f64,
 ) -> Result<ZonedDateTime, SpaTimeError> {
     if !(-1.0_f64..=2.0_f64).contains(&fraction_of_day) {
         return Err(SpaTimeError::EventOutOfRange);
     }
-    let naive = if crate::julian::is_fully_gregorian_year(utc_anchor.year()) {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::as_conversions,
-            reason = "A validated fraction in [-1, 2] rounds to at most 172800000 milliseconds, within i64."
-        )]
-        let milliseconds = (fraction_of_day * (SECONDS_PER_DAY * 1000.0)).round() as i64;
-        utc_anchor.checked_add(SignedDuration::from_millis(milliseconds)).ok()
-    } else {
-        let anchor_jd = julian_day_utc(utc_anchor, 0.0);
-        crate::julian::calendar_datetime(
-            anchor_jd + fraction_of_day,
+    match utc_anchor {
+        DayStart::Gregorian(timestamp) => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::as_conversions,
+                reason = "The validated interval [-1, 2] days fits in i64 milliseconds."
+            )]
+            let milliseconds = (fraction_of_day * (SECONDS_PER_DAY * 1000.0)).round() as i64;
+            timestamp
+                .checked_add(SignedDuration::from_millis(milliseconds))
+                .ok()
+                .map(|instant| instant.to_zoned_datetime(timezone.clone()))
+        }
+        DayStart::Historical(jd) => crate::julian::calendar_datetime(
+            jd + fraction_of_day,
             crate::julian::CalendarPrecision::Milliseconds,
         )
-    }.ok_or(SpaTimeError::EventOutOfRange)?;
-    crate::julian::project_calendar_datetime(naive, timezone).ok_or(SpaTimeError::EventOutOfRange)
+        .and_then(|utc| crate::julian::project_calendar_datetime(utc, timezone)),
+    }
+    .ok_or(SpaTimeError::EventOutOfRange)
 }
 
 impl fmt::Display for SolarDay {
@@ -521,9 +533,17 @@ impl EventModel {
             && self.altitude_sine_at(transit) > horizon
             && self.altitude_sine_at(upper) < horizon
         {
+            // A4 to A6 give a close initial estimate. Keep the date offset
+            // when either crossing falls outside this civil day.
+            let cos_arc = horizon_angle_cosine(
+                self.latitude_sin_cos,
+                noon.interpolated_declination.to_radians().sin_cos(),
+                horizon,
+            );
+            let offset = cos_arc.clamp(-1.0, 1.0).acos() / std::f64::consts::TAU;
             return (
-                Some(self.refine_crossing(lower, transit, true)),
-                Some(self.refine_crossing(transit, upper, false)),
+                Some(self.refine_crossing(lower, transit, transit - offset, true)),
+                Some(self.refine_crossing(transit, upper, transit + offset, false)),
             );
         }
 
@@ -555,11 +575,16 @@ impl EventModel {
         let brackets_rise = lower_height < 0.0_f64 && upper_height > 0.0_f64;
         let brackets_set = lower_height > 0.0_f64 && upper_height < 0.0_f64;
         let bracketed = if rising { brackets_rise } else { brackets_set };
-        bracketed.then(|| self.refine_crossing(lower, upper, rising))
+        bracketed.then(|| self.refine_crossing(lower, upper, f64::midpoint(lower, upper), rising))
     }
 
-    fn refine_crossing(&self, mut lower: f64, mut upper: f64, rising: bool) -> RefinedEvent {
-        let mut estimate = f64::midpoint(lower, upper);
+    fn refine_crossing(
+        &self,
+        mut lower: f64,
+        mut upper: f64,
+        mut estimate: f64,
+        rising: bool,
+    ) -> RefinedEvent {
         for _ in 0..NEWTON_REFINEMENT_STEPS {
             let (height, rate) = self.altitude_sine_and_rate_at(estimate);
             let residual = height - self.horizon_sine;
@@ -575,9 +600,13 @@ impl EventModel {
             } else {
                 upper = estimate;
             }
-            // Projection preserves the bracket even when a small slope sends
-            // Newton outside it. Bisection still bounds the remaining error.
-            estimate = candidate.clamp(lower, upper);
+            // Bisect when a near-zero slope would repeat an endpoint or
+            // send Newton outside the updated bracket.
+            estimate = if candidate > lower && candidate < upper {
+                candidate
+            } else {
+                f64::midpoint(lower, upper)
+            };
         }
         for _ in 0..EVENT_REFINEMENT_STEPS {
             let middle = f64::midpoint(lower, upper);
@@ -614,17 +643,45 @@ impl EventModel {
     }
 }
 
-// The earlier instant chooses the first midnight in a fold and applies
-// the post-transition offset when the clock skips midnight.
-fn local_civil_day_anchor(datetime: &ZonedDateTime) -> Option<DateTime> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DayStart {
+    Gregorian(Timestamp),
+    Historical(f64),
+}
+
+impl DayStart {
+    fn julian_day(self, dut1: f64) -> f64 {
+        match self {
+            Self::Gregorian(timestamp) => julian_day_utc(Offset::UTC.to_datetime(timestamp), dut1),
+            Self::Historical(jd) => jd + dut1 / SECONDS_PER_DAY,
+        }
+    }
+}
+
+fn local_civil_day_anchor(datetime: &ZonedDateTime) -> Option<DayStart> {
     let midnight = datetime.date().to_datetime(Time::MIN);
-    datetime
+    // Pick the first midnight in a fold and the post-transition offset in a gap.
+    let timestamp = datetime
         .time_zone()
         .to_ambiguous_timestamp(midnight)
         .earlier()
-        .ok()
-        .map(|timestamp| Offset::UTC.to_datetime(timestamp))
-        .filter(|utc| !crate::julian::is_gregorian_reform_gap(utc.date()))
+        .ok()?;
+    if crate::julian::is_fully_gregorian_year(midnight.year()) {
+        return Some(DayStart::Gregorian(timestamp));
+    }
+
+    let utc = Offset::UTC.to_datetime(timestamp);
+    if crate::julian::is_gregorian_reform_gap(midnight.date())
+        || crate::julian::is_gregorian_reform_gap(utc.date())
+    {
+        return None;
+    }
+    // March 1 at a positive offset can start on a Julian leap day that
+    // Jiff cannot represent. Apply the offset after converting the local label.
+    let offset = midnight.duration_since(utc).as_secs_f64();
+    Some(DayStart::Historical(
+        julian_day_utc(midnight, 0.0) - offset / SECONDS_PER_DAY,
+    ))
 }
 
 /// `(α, δ)` (degrees) at the given Julian Ephemeris Day.
@@ -637,8 +694,8 @@ fn right_ascension_and_declination(julian_ephemeris_day: f64) -> (f64, f64) {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::{
-        EARTH_SIDEREAL_DAILY_ROTATION_DEGREES, SUN_ELEVATION_AT_HORIZON_DEGREES, SolarDay,
-        approximate_sun_transit_time, approximate_sunrise_time, approximate_sunset_time,
+        DayStart, EARTH_SIDEREAL_DAILY_ROTATION_DEGREES, SUN_ELEVATION_AT_HORIZON_DEGREES,
+        SolarDay, approximate_sun_transit_time, approximate_sunrise_time, approximate_sunset_time,
         delta_t_corrected_event_time, event_local_hour_angle, interpolate_three_day_value,
         right_ascension_and_declination, sidereal_time_at_event, sun_altitude_at_event,
         sun_transit_time, sunrise_or_sunset_time, sunrise_sunset_local_hour_angle,
@@ -651,8 +708,8 @@ mod tests {
     };
     use crate::{SpaDateTime, julian};
     use jiff::{
-        SignedDuration, ZonedDateTime,
-        civil::{DateTime, date},
+        SignedDuration, Timestamp, ZonedDateTime,
+        civil::date,
         tz::{Offset, TimeZone},
     };
 
@@ -827,7 +884,7 @@ mod tests {
         );
         assert_eq!(
             super::local_civil_day_anchor(dt.datetime()).unwrap(),
-            date(2017, 10, 15).at(2, 0, 0, 0)
+            DayStart::Gregorian(utc(2017, 10, 15, 2, 0, 0).timestamp())
         );
         let observer = Observer::try_new(-23.533, -46.625, 760.0, 1010.0, 22.0).unwrap();
         let day = SolarDay::compute_with_delta_t(&dt, REFERENCE_DELTA_T_SECONDS, observer).unwrap();
@@ -1159,13 +1216,41 @@ mod tests {
     }
 
     #[test]
+    fn midnight_before_the_first_timestamp_is_unrepresentable() {
+        let first = Timestamp::MIN.to_zoned_datetime(TimeZone::UTC);
+        assert!(super::local_civil_day_anchor(&first).is_none());
+    }
+
+    #[test]
     fn midnight_in_the_reform_gap_cannot_anchor_events() {
-        let local = utc(1582, 10, 15, 12, 0, 0)
-            .with_time_zone(TimeZone::fixed(Offset::from_hours(2).unwrap()));
-        assert_eq!(
-            SolarDay::compute(&SpaDateTime::new(local), reference_observer()),
-            Err(crate::SpaTimeError::EventOutOfRange)
-        );
+        let zone = TimeZone::fixed(Offset::from_hours(2).unwrap());
+        for instant in [utc(1582, 10, 15, 12, 0, 0), utc(1582, 10, 4, 23, 0, 0)] {
+            let local = instant.with_time_zone(zone.clone());
+            assert_eq!(
+                SolarDay::compute(&SpaDateTime::new(local), reference_observer()),
+                Err(crate::SpaTimeError::EventOutOfRange)
+            );
+        }
+    }
+
+    #[test]
+    fn local_march_first_can_start_on_a_julian_only_leap_day() {
+        let zone = TimeZone::fixed(Offset::from_hours(2).unwrap());
+        let observer = Observer::try_at_sea_level_isa(40.0, 30.0).unwrap();
+        for year in [-1000, 1500] {
+            let local = utc(year, 3, 1, 10, 0, 0).with_time_zone(zone.clone());
+            let day =
+                SolarDay::compute_with_delta_t(&SpaDateTime::new(local), 69.1, observer).unwrap();
+            assert_eq!(day.transit.date(), date(year, 3, 1));
+            for crossing in [day.sunrise.unwrap(), day.sunset.unwrap()] {
+                assert_eq!(crossing.date(), day.transit.date());
+                assert!(
+                    (position_altitude(crossing, observer) - SUN_ELEVATION_AT_HORIZON_DEGREES)
+                        .abs()
+                        < 0.0003_f64
+                );
+            }
+        }
     }
 
     #[test]
@@ -1173,7 +1258,7 @@ mod tests {
         use super::event_datetime;
         use crate::SpaTimeError;
 
-        let anchor = date(2026, 5, 18).at(0, 0, 0, 0);
+        let anchor = DayStart::Gregorian(utc(2026, 5, 18, 0, 0, 0).timestamp());
         for fraction in [f64::NAN, f64::INFINITY, -1.001_f64, 2.001_f64] {
             assert_eq!(
                 event_datetime(anchor, &TimeZone::UTC, fraction),
@@ -1181,11 +1266,11 @@ mod tests {
             );
         }
         assert_eq!(
-            event_datetime(DateTime::MAX, &TimeZone::UTC, 1.0),
+            event_datetime(DayStart::Gregorian(Timestamp::MAX), &TimeZone::UTC, 1.0),
             Err(SpaTimeError::EventOutOfRange)
         );
         assert_eq!(
-            event_datetime(DateTime::MIN, &TimeZone::UTC, -1.0),
+            event_datetime(DayStart::Gregorian(Timestamp::MIN), &TimeZone::UTC, -1.0),
             Err(SpaTimeError::EventOutOfRange)
         );
     }
@@ -1195,7 +1280,7 @@ mod tests {
         use super::RefinedEvent;
         use crate::SpaTimeError;
 
-        let anchor = date(2026, 5, 18).at(0, 0, 0, 0);
+        let anchor = DayStart::Gregorian(utc(2026, 5, 18, 0, 0, 0).timestamp());
         let event = RefinedEvent {
             fraction_of_day: 0.5,
             local_hour_angle: 0.0,
@@ -1214,6 +1299,23 @@ mod tests {
                 SolarDay::from_events(anchor, &TimeZone::UTC, 0.0, transit, sunrise, sunset),
                 Err(SpaTimeError::EventOutOfRange)
             );
+        }
+    }
+
+    #[test]
+    fn newton_can_start_at_either_extremum_with_zero_slope() {
+        let drift = EARTH_SIDEREAL_DAILY_ROTATION_DEGREES - super::FULL_REVOLUTION_DEGREES;
+        let model = super::EventModel {
+            sidereal: -0.5_f64 * EARTH_SIDEREAL_DAILY_ROTATION_DEGREES,
+            alpha: super::Interpolation::new(-drift, 0.0, drift),
+            delta: super::Interpolation::new(0.0, 0.0, 0.0),
+            latitude_sin_cos: (0.0_f64, 1.0_f64),
+            horizon_sine: 0.0,
+            longitude: 0.0,
+        };
+        for start in [0.0_f64, 0.5_f64] {
+            let crossing = model.refine_crossing(0.0, 0.5, start, true);
+            assert!((crossing.fraction_of_day - 0.25).abs() < 1e-9_f64);
         }
     }
 
@@ -1305,12 +1407,12 @@ mod tests {
         use super::event_datetime;
         use crate::SpaTimeError;
 
-        let last_julian = date(1582, 10, 4).at(0, 0, 0, 0);
+        let last_julian = super::local_civil_day_anchor(&utc(1582, 10, 4, 0, 0, 0)).unwrap();
         assert_eq!(
             event_datetime(last_julian, &TimeZone::UTC, 1.0).unwrap(),
             utc(1582, 10, 15, 0, 0, 0)
         );
-        let julian_leap_eve = date(-1000, 2, 28).at(0, 0, 0, 0);
+        let julian_leap_eve = super::local_civil_day_anchor(&utc(-1000, 2, 28, 0, 0, 0)).unwrap();
         assert_eq!(
             event_datetime(julian_leap_eve, &TimeZone::UTC, 1.0),
             Err(SpaTimeError::EventOutOfRange)
