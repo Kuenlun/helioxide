@@ -23,14 +23,28 @@ use crate::nutation::nutation_in_longitude_and_obliquity;
 use crate::obliquity::true_obliquity_of_ecliptic;
 use crate::parallax::{equatorial_horizontal_parallax, topocentric_equatorial_coordinates};
 use crate::sidereal::{apparent_sidereal_time, mean_sidereal_time};
-use chrono::{TimeZone, Utc};
+use jiff::{ZonedDateTime, civil::date, tz::TimeZone};
+
+pub(crate) fn utc(
+    year: i16,
+    month: i8,
+    day: i8,
+    hour: i8,
+    minute: i8,
+    second: i8,
+) -> ZonedDateTime {
+    date(year, month, day)
+        .at(hour, minute, second, 0)
+        .to_zoned_datetime(TimeZone::UTC)
+        .unwrap()
+}
 
 /// JD for Table A5.1: 2003-10-17 12:30:30 LST at TZ = -7 h (19:30:30 UT).
 /// Reconstructed from the civil instant rather than the report's six-decimal
 /// printed value, which loses ~2e-7 d that `L1 ≈ 6e11` amplifies into the
 /// trailing decimals.
 pub(crate) fn reference_jd() -> f64 {
-    let utc = Utc.with_ymd_and_hms(2003, 10, 17, 19, 30, 30).unwrap();
+    let utc = utc(2003, 10, 17, 19, 30, 30);
     julian_day(&SpaDateTime::new(utc))
 }
 

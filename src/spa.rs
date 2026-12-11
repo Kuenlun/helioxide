@@ -2,13 +2,12 @@
 // helioxide - Rust implementation of NREL Solar Position Algorithm (SPA)
 // Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
 
-//! Orchestrator running the full SPA pipeline end to end.
+//! Observer, receiving surface and solar position.
 
 use core::fmt;
 
 use crate::time::{SpaTimeError, validate_spa_time};
 
-use chrono::TimeZone;
 use thiserror::Error;
 
 use crate::{
@@ -260,7 +259,7 @@ pub enum SurfaceError {
     InvalidAzimuthRotation(f64),
 }
 
-/// Full output of the SPA pipeline. Fields are ordered by paper section.
+/// Solar coordinates and intermediate quantities in report order.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SolarPosition {
     /// Julian day in UT1.
@@ -358,40 +357,25 @@ pub struct SolarPosition {
 }
 
 impl SolarPosition {
-    /// Run the full SPA pipeline, resolving `ΔT` via
-    /// [`crate::delta_t::delta_t_seconds_for_datetime`] (observed USNO value
-    /// when available, polynomial approximation otherwise). Use
-    /// [`Self::compute_with_delta_t`] to pin a specific `ΔT`, and
-    /// [`Self::surface_incidence`] for the angle of incidence on a tilted
-    /// surface.
+    /// Compute the solar position with [observed or estimated ΔT](crate::delta_t).
     ///
     /// # Errors
-    /// Returns [`SpaTimeError`] for unsupported UTC years, invalid delta T
-    /// or unrepresentable event times.
-    pub fn compute<Tz: TimeZone>(
-        datetime: &SpaDateTime<Tz>,
-        observer: Observer,
-    ) -> Result<Self, SpaTimeError> {
+    /// Returns [`SpaTimeError`] for a UTC date outside the SPA calendar.
+    pub fn compute(datetime: &SpaDateTime, observer: Observer) -> Result<Self, SpaTimeError> {
         let delta_t = crate::delta_t::delta_t_seconds_for_datetime(datetime.datetime());
         Self::compute_with_delta_t(datetime, delta_t, observer)
     }
 
-    /// Run the full SPA pipeline with an explicit `ΔT = TT − UT1` (seconds,
-    /// ≈ 69.1 s in 2026).
-    ///
-    /// Reach for this when reproducing NREL reference cases or honouring an
-    /// IERS bulletin value; otherwise [`Self::compute`] picks the best
-    /// available `ΔT` automatically.
+    /// Compute the solar position with an explicit `ΔT = TT − UT1` in seconds.
     ///
     /// # Errors
-    /// Returns [`SpaTimeError`] for unsupported UTC years, invalid delta T
-    /// or unrepresentable event times.
+    /// Returns [`SpaTimeError`] for an unsupported UTC date or invalid ΔT.
     #[expect(
         clippy::many_single_char_names,
         reason = "Keep the parameter names and grouping used by the SPA equations."
     )]
-    pub fn compute_with_delta_t<Tz: TimeZone>(
-        datetime: &SpaDateTime<Tz>,
+    pub fn compute_with_delta_t(
+        datetime: &SpaDateTime,
         delta_t: f64,
         observer: Observer,
     ) -> Result<Self, SpaTimeError> {
@@ -694,19 +678,19 @@ impl fmt::Display for SolarPosition {
 mod tests {
     use super::{Observer, ObserverError, SolarPosition, Surface, SurfaceError};
     use crate::SpaDateTime;
+    use crate::test_fixtures::utc;
     use crate::test_fixtures::{
         REFERENCE_ELEVATION_METRES, REFERENCE_LATITUDE_DEGREES, REFERENCE_LONGITUDE_DEGREES,
         REFERENCE_PRESSURE_MILLIBARS, REFERENCE_TEMPERATURE_CELSIUS,
     };
-    use chrono::{TimeZone, Utc};
     use core::fmt::{self, Write};
 
     const REFERENCE_DELTA_T_SECONDS: f64 = 67.0;
     const REFERENCE_SURFACE_SLOPE_DEGREES: f64 = 30.0;
     const REFERENCE_SURFACE_AZIMUTH_ROTATION_DEGREES: f64 = -10.0;
 
-    fn reference_datetime() -> SpaDateTime<Utc> {
-        SpaDateTime::new(Utc.with_ymd_and_hms(2003, 10, 17, 19, 30, 30).unwrap())
+    fn reference_datetime() -> SpaDateTime {
+        SpaDateTime::new(utc(2003, 10, 17, 19, 30, 30))
     }
 
     fn reference_observer() -> Observer {

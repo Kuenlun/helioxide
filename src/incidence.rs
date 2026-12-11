@@ -132,13 +132,14 @@ mod tests {
 
     #[test]
     fn surfaces_aligned_to_hourly_solar_positions_remain_finite() {
+        use crate::test_fixtures::utc;
         use crate::{Observer, SolarPosition, SpaDateTime, Surface};
-        use chrono::{TimeDelta, TimeZone, Utc};
+        use jiff::SignedDuration;
 
         let observer = Observer::try_at_sea_level_isa(0.0, 0.0).unwrap();
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = utc(2026, 1, 1, 0, 0, 0);
         for hour in 0..8760 {
-            let datetime = SpaDateTime::new(start + TimeDelta::hours(hour));
+            let datetime = SpaDateTime::new(&start + SignedDuration::from_hours(hour));
             let position = SolarPosition::compute_with_delta_t(&datetime, 69.1, observer).unwrap();
             let surface = Surface::try_new(
                 position.topocentric_zenith,

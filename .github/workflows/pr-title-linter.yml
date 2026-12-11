@@ -4,8 +4,12 @@ on:
   pull_request:
     types:
       - opened
+      - reopened
       - edited
       - synchronize
+
+permissions:
+  pull-requests: read
 
 jobs:
   validate-title:
