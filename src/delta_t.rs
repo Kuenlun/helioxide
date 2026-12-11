@@ -17,7 +17,12 @@
 //! - <https://maia.usno.navy.mil/information/eo-values>
 //! - <https://eclipse.gsfc.nasa.gov/SEcat5/deltatpoly.html>
 
-use chrono::{DateTime, Datelike, TimeZone, Timelike};
+use crate::time::SECONDS_PER_DAY;
+use jiff::{
+    ZonedDateTime,
+    civil::{DateTime, Time},
+    tz::Offset,
+};
 
 const EM_NEG500_TO_500_COEFFS: [f64; 7] = [
     10_583.6,
@@ -92,10 +97,6 @@ const EM_2005_TO_2050_COEFFS: [f64; 3] = [62.92, 0.322_17, 0.005_589];
 /// long-term parabola, picked so the join at 2050 is continuous.
 const TRANSITION_END_YEAR: f64 = 2150.0;
 
-const SECONDS_PER_DAY: f64 = 86_400.0;
-const DAYS_IN_COMMON_YEAR: f64 = 365.0;
-const DAYS_IN_LEAP_YEAR: f64 = 366.0;
-
 /// Approximate `ΔT` (seconds) at the given Espenak-Meeus decimal year.
 #[must_use]
 pub fn approximate_delta_t_seconds(decimal_year: f64) -> f64 {
@@ -136,7 +137,7 @@ pub fn approximate_delta_t_seconds(decimal_year: f64) -> f64 {
 
 /// Approximate `ΔT` (seconds) for the UTC instant of `datetime`.
 #[must_use]
-pub fn approximate_delta_t_seconds_for_datetime<Tz: TimeZone>(datetime: &DateTime<Tz>) -> f64 {
+pub fn approximate_delta_t_seconds_for_datetime(datetime: &ZonedDateTime) -> f64 {
     approximate_delta_t_seconds(decimal_year(datetime))
 }
 
@@ -146,45 +147,33 @@ pub fn approximate_delta_t_seconds_for_datetime<Tz: TimeZone>(datetime: &DateTim
 /// samples, when inside the published window, otherwise the polynomial
 /// approximation.
 #[must_use]
-pub fn delta_t_seconds_for_datetime<Tz: TimeZone>(datetime: &DateTime<Tz>) -> f64 {
+pub fn delta_t_seconds_for_datetime(datetime: &ZonedDateTime) -> f64 {
     observed_delta_t_seconds_for_datetime(datetime)
         .unwrap_or_else(|| approximate_delta_t_seconds_for_datetime(datetime))
 }
 
 /// Observed `ΔT` (seconds) at the UTC instant of `datetime`.
 ///
-/// Interpolates monthly samples, then daily observations in the final month.
+/// Interpolates monthly samples, then daily observations from September 2026.
 /// Returns [`None`] outside the observed window, without using predictions.
 #[must_use]
-pub fn observed_delta_t_seconds_for_datetime<Tz: TimeZone>(datetime: &DateTime<Tz>) -> Option<f64> {
-    let naive = datetime.naive_utc();
-    let year = naive.year();
-    let month = naive.month();
-
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "Chrono years are bounded to about +/-262,000 and months to 1..=12."
-    )]
-    let idx = (i64::from(year) - i64::from(OBSERVED_BASE_YEAR)) * 12_i64
-        + (i64::from(month) - i64::from(OBSERVED_BASE_MONTH));
-    let idx = usize::try_from(idx).ok()?;
-    let monthly_samples = OBSERVED_DELTA_T.get(idx..)?;
-
-    let seconds_into_day =
-        f64::from(naive.nanosecond()).mul_add(1.0e-9, f64::from(naive.num_seconds_from_midnight()));
-    let day_of_month = f64::from(naive.day0());
-    let day_fraction = seconds_into_day / SECONDS_PER_DAY;
-    let (samples, fraction) = if monthly_samples.len() == 1 {
-        #[expect(
-            clippy::as_conversions,
-            reason = "Chrono day0 is in 0..=30 and fits every supported usize."
-        )]
-        let day_index = naive.day0() as usize;
-        (FINAL_MONTH_DAILY_DELTA_T.get(day_index..)?, day_fraction)
+pub fn observed_delta_t_seconds_for_datetime(datetime: &ZonedDateTime) -> Option<f64> {
+    let utc = Offset::UTC.to_datetime(datetime.timestamp());
+    let fraction = day_fraction(utc);
+    let (samples, fraction) = if utc.date() >= DAILY_START {
+        let days = utc.date().duration_since(DAILY_START).as_hours() / 24;
+        (samples_from(&DAILY_DELTA_T, days)?, fraction)
     } else {
+        #[expect(
+            clippy::arithmetic_side_effects,
+            reason = "Jiff years fit in i16, so the month offset fits in i32."
+        )]
+        let months = (i32::from(utc.year()) - OBSERVED_BASE_YEAR) * 12_i32 + i32::from(utc.month())
+            - OBSERVED_BASE_MONTH;
+        let day = f64::from(utc.day()) - 1.0_f64;
         (
-            monthly_samples,
-            (day_of_month + day_fraction) / f64::from(days_in_month(year, month)),
+            samples_from(OBSERVED_DELTA_T, i64::from(months))?,
+            (day + fraction) / f64::from(utc.days_in_month()),
         )
     };
     let (a, remaining) = samples.split_first()?;
@@ -196,22 +185,20 @@ pub fn observed_delta_t_seconds_for_datetime<Tz: TimeZone>(datetime: &DateTime<T
     Some((b - a).mul_add(fraction, *a))
 }
 
+fn samples_from(series: &[f64], offset: i64) -> Option<&[f64]> {
+    series.get(usize::try_from(offset).ok()?..)
+}
+
 /// Decimal year `year + day_of_year_fraction`, honouring the Gregorian leap rule.
 #[must_use]
-pub fn decimal_year<Tz: TimeZone>(datetime: &DateTime<Tz>) -> f64 {
-    let naive = datetime.naive_utc();
-    let year = naive.year();
-    let days_in_year = if is_gregorian_leap_year(year) {
-        DAYS_IN_LEAP_YEAR
-    } else {
-        DAYS_IN_COMMON_YEAR
-    };
+pub fn decimal_year(datetime: &ZonedDateTime) -> f64 {
+    let utc = Offset::UTC.to_datetime(datetime.timestamp());
+    let elapsed = f64::from(utc.day_of_year()) - 1.0_f64 + day_fraction(utc);
+    f64::from(utc.year()) + elapsed / f64::from(utc.days_in_year())
+}
 
-    let seconds_into_day =
-        f64::from(naive.nanosecond()).mul_add(1.0e-9, f64::from(naive.num_seconds_from_midnight()));
-    let day_fraction = (seconds_into_day / SECONDS_PER_DAY) + f64::from(naive.ordinal0());
-
-    f64::from(year) + day_fraction / days_in_year
+fn day_fraction(utc: DateTime) -> f64 {
+    utc.time().duration_since(Time::MIN).as_secs_f64() / SECONDS_PER_DAY
 }
 
 /// Morrison-Stephenson 2004: `ΔT = -20 + 32·((y - 1820)/100)²` (seconds).
@@ -237,21 +224,6 @@ fn evaluate_horner(coefficients: &[f64], x: f64) -> f64 {
         .fold(0.0_f64, |acc, &c| acc.mul_add(x, c))
 }
 
-#[inline]
-const fn is_gregorian_leap_year(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-}
-
-#[inline]
-const fn days_in_month(year: i32, month: u32) -> u32 {
-    match month {
-        2 if is_gregorian_leap_year(year) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
-}
-
 /// Calendar anchor of the first observed `ΔT` sample.
 const OBSERVED_BASE_YEAR: i32 = 1973;
 const OBSERVED_BASE_MONTH: i32 = 2;
@@ -259,11 +231,9 @@ const OBSERVED_BASE_MONTH: i32 = 2;
 /// Observed monthly `ΔT` values (seconds), one entry per month starting at
 /// (`OBSERVED_BASE_YEAR`, `OBSERVED_BASE_MONTH`), each sampled at 00:00 UTC on
 /// the first of the month. Feb 1973 through Apr 2026 come from
-/// <https://maia.usno.navy.mil/ser7/deltat.data>. May through Sep 2026 use
-/// <https://maia.usno.navy.mil/ser7/finals2000A.all>, retrieved 2026-09-20:
-/// May-Aug use final Bulletin B UT1-UTC, Sep uses the observed Bulletin A
-/// value (flag I, not prediction P). Convert with ΔT = 32.184 + 37 - (UT1-UTC).
-/// The 37-second TAI-UTC offset applies since 2017-01-01.
+/// <https://maia.usno.navy.mil/ser7/deltat.data>. From May 2026, use
+/// ΔT = 69.184 − (UT1 − UTC) with Bulletin B from
+/// <https://maia.usno.navy.mil/ser7/finals2000A.all>, then observed Bulletin A (I).
 #[rustfmt::skip]
 const OBSERVED_DELTA_T: &[f64] = &[
     // 1973
@@ -427,38 +397,36 @@ const OBSERVED_DELTA_T: &[f64] = &[
     69.0909, 69.1042,
     // 2026
     69.1099, 69.1133, 69.1168, 69.1330,
-    69.151_074_4, 69.166_230_4, 69.169_508_4, 69.171_291_9, 69.181_582_7,
+    69.151_074_4, 69.166_230_4, 69.169_508_4, 69.171_291_9, DAILY_DELTA_T[0],
 ];
 
-/// Daily continuation of the last month in `OBSERVED_DELTA_T`, starting on
-/// its first day. Observed (I) Bulletin A UT1-UTC from finals2000A.all,
-/// 2026-09-01 through 2026-09-17, using the same TT-UTC conversion above.
-const FINAL_MONTH_DAILY_DELTA_T: &[f64] = &[
-    69.181_582_7,
-    69.182_277_5,
-    69.182_783_4,
-    69.183_054_2,
-    69.183_078_8,
-    69.183_114_6,
-    69.183_312_2,
-    69.183_786_2,
-    69.184_506_8,
-    69.185_521_8,
-    69.186_665_4,
-    69.187_860_2,
-    69.189_057_4,
-    69.190_176_9,
-    69.191_123_6,
-    69.191_884_4,
-    69.192_633_7,
+// Shared endpoint with the monthly series. Last observation 2026-12-10 UTC.
+const DAILY_START: jiff::civil::Date = jiff::civil::date(2026, 9, 1);
+#[rustfmt::skip]
+const DAILY_DELTA_T: [f64; 101] = [
+    69.181_546_6, 69.182_240_4, 69.182_736_9, 69.182_966_8, 69.183_017_0, 69.183_063_9, 69.183_289_4,
+    69.183_744_0, 69.184_464_8, 69.185_449_6, 69.186_613_6, 69.187_834_1, 69.189_034_7, 69.190_194_9,
+    69.191_103_7, 69.191_868_0, 69.192_470_0, 69.192_936_6, 69.193_427_7, 69.193_958_9, 69.194_584_8,
+    69.195_366_3, 69.196_339_4, 69.197_501_1, 69.198_817_6, 69.200_286_2, 69.201_828_3, 69.203_311_8,
+    69.204_614_3, 69.205_680_5, 69.206_495_7, 69.207_089_2, 69.207_613_2, 69.208_200_3, 69.208_963_9,
+    69.209_992_0, 69.211_242_2, 69.212_647_8, 69.214_122_2, 69.215_578_5, 69.216_963_7, 69.218_213_1,
+    69.219_231_0, 69.220_049_5, 69.220_664_8, 69.221_176_0, 69.221_736_5, 69.222_375_5, 69.223_157_7,
+    69.224_135_2, 69.225_356_0, 69.226_797_0, 69.228_437_8, 69.230_142_9, 69.231_796_5, 69.233_369_2,
+    69.234_721_7, 69.235_785_0, 69.236_560_0, 69.237_206_7, 69.237_892_8, 69.238_681_0, 69.239_664_4,
+    69.240_814_9, 69.242_151_4, 69.243_554_6, 69.244_929_9, 69.246_200_7, 69.247_300_5, 69.248_304_4,
+    69.249_211_5, 69.250_065_6, 69.250_864_3, 69.251_668_8, 69.252_556_3, 69.253_535_7, 69.254_628_6,
+    69.255_824_2, 69.257_211_0, 69.258_810_6, 69.260_553_0, 69.262_378_8, 69.264_118_9, 69.265_676_4,
+    69.266_954_6, 69.268_024_4, 69.268_972_7, 69.269_894_6, 69.270_927_2, 69.272_108_0, 69.273_483_5,
+    69.275_019_3, 69.276_644_9, 69.278_285_1, 69.279_820_1, 69.281_137_8, 69.282_164_0, 69.282_888_1,
+    69.283_409_5, 69.283_823_7, 69.284_239_9,
 ];
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Timelike, Utc};
-    use chrono_tz::Tz;
+    use crate::test_fixtures::utc;
+    use jiff::{SignedDuration, civil::date, tz::TimeZone};
 
     /// `(year_at_substitution_zero, constant_term)` for each segment.
     /// Boundary years use a `1e-7 yr` nudge because the dispatch is `prev < y ≤ next`.
@@ -528,16 +496,16 @@ mod tests {
 
     #[test]
     fn decimal_year_anchors_january_first_to_year_dot_zero() {
-        for year in [1_900_i32, 1_999_i32, 2_000_i32, 2_024_i32, 2_026_i32] {
-            let dt = Utc.with_ymd_and_hms(year, 1, 1, 0, 0, 0).unwrap();
+        for year in [1_900_i16, 1_999_i16, 2_000_i16, 2_024_i16, 2_026_i16] {
+            let dt = utc(year, 1, 1, 0, 0, 0);
             assert!((decimal_year(&dt) - f64::from(year)).abs() < f64::EPSILON);
         }
     }
 
     #[test]
     fn decimal_year_recognises_leap_days() {
-        for year in [2_000_i32, 2_024_i32] {
-            let dt = Utc.with_ymd_and_hms(year, 2, 29, 0, 0, 0).unwrap();
+        for year in [2_000_i16, 2_024_i16] {
+            let dt = utc(year, 2, 29, 0, 0, 0);
             let expected = f64::from(year) + 59.0_f64 / 366.0_f64;
             assert!((decimal_year(&dt) - expected).abs() < 1e-9_f64);
         }
@@ -545,7 +513,7 @@ mod tests {
 
     #[test]
     fn decimal_year_last_moment_of_leap_year_stays_inside() {
-        let dt = Utc.with_ymd_and_hms(2_024, 12, 31, 23, 59, 59).unwrap();
+        let dt = utc(2_024, 12, 31, 23, 59, 59);
         let computed = decimal_year(&dt);
         let expected = 2_024.0_f64 + (365.0_f64 + 86_399.0_f64 / 86_400.0_f64) / 366.0_f64;
         assert!((computed - expected).abs() < 1e-12_f64);
@@ -554,19 +522,20 @@ mod tests {
 
     #[test]
     fn decimal_year_propagates_subsecond_precision() {
-        let base = Utc.with_ymd_and_hms(2_026, 5, 16, 12, 0, 0).unwrap();
-        let with_nanos = base.with_nanosecond(500_000_000).unwrap();
+        let base = utc(2_026, 5, 16, 12, 0, 0);
+        let with_nanos = &base + SignedDuration::from_millis(500);
         let delta = decimal_year(&with_nanos) - decimal_year(&base);
         assert!((delta - 0.5 / 86_400.0 / 365.0).abs() < 1e-12_f64);
     }
 
     #[test]
     fn decimal_year_is_timezone_invariant() {
-        let madrid = Tz::Europe__Madrid
-            .with_ymd_and_hms(2_026, 5, 16, 18, 0, 0)
+        let madrid = date(2_026, 5, 16)
+            .at(18, 0, 0, 0)
+            .in_tz("Europe/Madrid")
             .unwrap();
-        let honolulu = madrid.with_timezone(&Tz::Pacific__Honolulu);
-        let utc = madrid.with_timezone(&Utc);
+        let honolulu = madrid.in_tz("Pacific/Honolulu").unwrap();
+        let utc = madrid.with_time_zone(TimeZone::UTC);
         let m = decimal_year(&madrid);
         assert!((m - decimal_year(&honolulu)).abs() < f64::EPSILON);
         assert!((m - decimal_year(&utc)).abs() < f64::EPSILON);
@@ -578,7 +547,7 @@ mod tests {
         reason = "These cases require exact preservation of stored values or exact boundary results."
     )]
     fn for_datetime_is_pure_composition() {
-        let dt = Utc.with_ymd_and_hms(2_026, 5, 16, 12, 0, 0).unwrap();
+        let dt = utc(2_026, 5, 16, 12, 0, 0);
         assert_eq!(
             approximate_delta_t_seconds_for_datetime(&dt),
             approximate_delta_t_seconds(decimal_year(&dt)),
@@ -588,7 +557,7 @@ mod tests {
     #[test]
     fn observed_lookup_matches_table_anchor_on_first_of_month() {
         // 2020-01-01 00:00 UTC → first cell of the 2020 row.
-        let dt = Utc.with_ymd_and_hms(2_020, 1, 1, 0, 0, 0).unwrap();
+        let dt = utc(2_020, 1, 1, 0, 0, 0);
         let v = observed_delta_t_seconds_for_datetime(&dt).unwrap();
         assert!((v - 69.3612).abs() < 1e-12_f64);
     }
@@ -596,7 +565,7 @@ mod tests {
     #[test]
     fn observed_lookup_interpolates_linearly_between_months() {
         // Halfway through April 2021 (30 days): expect mean of Apr 1 and May 1.
-        let dt = Utc.with_ymd_and_hms(2_021, 4, 16, 0, 0, 0).unwrap();
+        let dt = utc(2_021, 4, 16, 0, 0, 0);
         let expected = f64::midpoint(69.3582, 69.3673);
         let v = observed_delta_t_seconds_for_datetime(&dt).unwrap();
         assert!((v - expected).abs() < 1e-9_f64);
@@ -605,7 +574,7 @@ mod tests {
     #[test]
     fn observed_lookup_honours_february_leap_day_count() {
         // 2020 is a leap year: Feb has 29 days, midpoint sits at Feb 15 12:00 UTC.
-        let dt = Utc.with_ymd_and_hms(2_020, 2, 15, 12, 0, 0).unwrap();
+        let dt = utc(2_020, 2, 15, 12, 0, 0);
         let expected = f64::midpoint(69.3752, 69.3890);
         let v = observed_delta_t_seconds_for_datetime(&dt).unwrap();
         assert!((v - expected).abs() < 1e-9_f64);
@@ -613,33 +582,34 @@ mod tests {
 
     #[test]
     fn observed_lookup_returns_none_before_first_sample() {
-        let before = Utc.with_ymd_and_hms(1_973, 1, 31, 23, 59, 59).unwrap();
+        let before = utc(1_973, 1, 31, 23, 59, 59);
         assert!(observed_delta_t_seconds_for_datetime(&before).is_none());
-        let way_before = Utc.with_ymd_and_hms(1_900, 6, 1, 0, 0, 0).unwrap();
+        let way_before = utc(1_900, 6, 1, 0, 0, 0);
         assert!(observed_delta_t_seconds_for_datetime(&way_before).is_none());
     }
 
     #[test]
     fn observed_lookup_includes_the_last_sample_but_not_later_instants() {
-        let last = Utc.with_ymd_and_hms(2_026, 9, 17, 0, 0, 0).unwrap();
+        let last = utc(2_026, 12, 10, 0, 0, 0);
         assert!(
-            (observed_delta_t_seconds_for_datetime(&last).unwrap() - 69.192_633_7).abs()
+            (observed_delta_t_seconds_for_datetime(&last).unwrap() - 69.284_239_9).abs()
                 < f64::EPSILON
         );
-        let after = last + chrono::TimeDelta::nanoseconds(1);
+        let after = last + SignedDuration::from_nanos(1);
         assert!(observed_delta_t_seconds_for_datetime(&after).is_none());
-        let next_month = Utc.with_ymd_and_hms(2_026, 10, 1, 0, 0, 0).unwrap();
+        let next_month = utc(2_027, 1, 1, 0, 0, 0);
         assert!(observed_delta_t_seconds_for_datetime(&next_month).is_none());
-        let much_later = Utc.with_ymd_and_hms(2_030, 1, 1, 0, 0, 0).unwrap();
+        let much_later = utc(2_030, 1, 1, 0, 0, 0);
         assert!(observed_delta_t_seconds_for_datetime(&much_later).is_none());
     }
 
     #[test]
     fn observed_lookup_is_timezone_invariant() {
-        let madrid = Tz::Europe__Madrid
-            .with_ymd_and_hms(2_024, 7, 1, 2, 0, 0)
+        let madrid = date(2_024, 7, 1)
+            .at(2, 0, 0, 0)
+            .in_tz("Europe/Madrid")
             .unwrap();
-        let utc = madrid.with_timezone(&Utc);
+        let utc = madrid.with_time_zone(TimeZone::UTC);
         let m = observed_delta_t_seconds_for_datetime(&madrid).unwrap();
         let u = observed_delta_t_seconds_for_datetime(&utc).unwrap();
         assert!((m - u).abs() < 1e-12_f64);
@@ -650,7 +620,7 @@ mod tests {
         // 2024-07-01 00:00 UTC: observed table gives 69.1879 exactly. The
         // Espenak-Meeus 2005-2050 quadratic predicts ~69.96 s at that date,
         // so the gap is large enough to verify the lookup is wired in.
-        let dt = Utc.with_ymd_and_hms(2_024, 7, 1, 0, 0, 0).unwrap();
+        let dt = utc(2_024, 7, 1, 0, 0, 0);
         let observed = delta_t_seconds_for_datetime(&dt);
         assert!((observed - 69.1879).abs() < 1e-12_f64);
         assert!((observed - approximate_delta_t_seconds_for_datetime(&dt)).abs() > 0.5_f64);
@@ -658,8 +628,8 @@ mod tests {
 
     #[test]
     fn unified_delta_t_falls_back_to_approximation_outside_window() {
-        let pre = Utc.with_ymd_and_hms(1_900, 6, 1, 0, 0, 0).unwrap();
-        let post = Utc.with_ymd_and_hms(2_030, 1, 1, 0, 0, 0).unwrap();
+        let pre = utc(1_900, 6, 1, 0, 0, 0);
+        let post = utc(2_030, 1, 1, 0, 0, 0);
         for dt in [pre, post] {
             #[expect(
                 clippy::float_cmp,
@@ -675,17 +645,6 @@ mod tests {
     }
 
     #[test]
-    fn days_in_month_handles_february_leap_rule() {
-        assert_eq!(days_in_month(2_020, 2), 29);
-        assert_eq!(days_in_month(2_021, 2), 28);
-        assert_eq!(days_in_month(1_900, 2), 28);
-        assert_eq!(days_in_month(2_000, 2), 29);
-        assert_eq!(days_in_month(2_023, 1), 31);
-        assert_eq!(days_in_month(2_023, 4), 30);
-        assert_eq!(days_in_month(2_023, 12), 31);
-    }
-
-    #[test]
     fn observed_table_is_well_formed() {
         // 1973-02 through 2026-09, inclusive.
         assert_eq!(OBSERVED_DELTA_T.len(), 644);
@@ -694,20 +653,10 @@ mod tests {
     }
 
     #[test]
-    fn leap_year_predicate_covers_400_year_cycle() {
-        assert!(is_gregorian_leap_year(2_000));
-        assert!(is_gregorian_leap_year(2_024));
-        assert!(!is_gregorian_leap_year(1_900));
-        assert!(!is_gregorian_leap_year(2_023));
-        assert!(is_gregorian_leap_year(-4));
-        assert!(!is_gregorian_leap_year(-1));
-    }
-
-    #[test]
     fn automatic_position_uses_the_observation_at_a_sample() {
         use crate::{Observer, SolarPosition, SpaDateTime};
 
-        let date = SpaDateTime::new(Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap());
+        let date = SpaDateTime::new(utc(2026, 4, 1, 0, 0, 0));
         let observer = Observer::try_new(39.742_476, -105.1786, 1830.14, 820.0, 11.0).unwrap();
         let position = SolarPosition::compute(&date, observer).unwrap();
         assert!((position.topocentric_zenith - 74.689_387_349_685_79).abs() < 1e-7_f64);
@@ -725,9 +674,12 @@ mod tests {
             (6, 0.017_769_6_f64),
             (7, 0.014_491_6_f64),
             (8, 0.012_708_1_f64),
-            (9, 0.002_417_3_f64),
+            (9, 0.002_453_4_f64),
+            (10, -0.022_495_7_f64),
+            (11, -0.054_681_f64),
+            (12, -0.091_019_3_f64),
         ] {
-            let date = Utc.with_ymd_and_hms(2026, month, 1, 0, 0, 0).unwrap();
+            let date = utc(2026, month, 1, 0, 0, 0);
             let expected = 69.184_f64 - ut1_minus_utc;
             assert!(
                 (observed_delta_t_seconds_for_datetime(&date).unwrap() - expected).abs()
@@ -749,7 +701,7 @@ mod tests {
             (8, 65.816_436_608_155_21_f64, 273.956_411_694_108_06_f64),
             (9, 72.948_140_058_926_19_f64, 266.736_587_914_601_7_f64),
         ] {
-            let date = SpaDateTime::new(Utc.with_ymd_and_hms(2026, month, 1, 0, 0, 0).unwrap());
+            let date = SpaDateTime::new(utc(2026, month, 1, 0, 0, 0));
             let position = SolarPosition::compute(&date, observer).unwrap();
             assert!((position.topocentric_zenith - zenith).abs() < 1e-7_f64);
             assert!((position.topocentric_azimuth - azimuth).abs() < 1e-7_f64);
@@ -758,29 +710,28 @@ mod tests {
 
     #[test]
     fn daily_continuation_preserves_the_month_boundary_and_interpolates_observations() {
-        let first = Utc.with_ymd_and_hms(2026, 9, 1, 0, 0, 0).unwrap();
-        let just_before = first - chrono::TimeDelta::nanoseconds(1);
+        let first = utc(2026, 9, 1, 0, 0, 0);
+        let just_before = &first - SignedDuration::from_nanos(1);
         let midnight = observed_delta_t_seconds_for_datetime(&first).unwrap();
         assert!(
             (observed_delta_t_seconds_for_datetime(&just_before).unwrap() - midnight).abs()
                 < 1e-12_f64
         );
-        let midday = first + chrono::TimeDelta::hours(12);
-        let expected = f64::midpoint(69.181_582_7, 69.182_277_5);
+        let midday = first + SignedDuration::from_hours(12);
+        let expected = f64::midpoint(69.181_546_6, 69.182_240_4);
         assert!(
             (observed_delta_t_seconds_for_datetime(&midday).unwrap() - expected).abs() < 1e-12_f64
         );
-        let after_observations = Utc.with_ymd_and_hms(2026, 9, 18, 0, 0, 0).unwrap();
+        let after_observations = utc(2026, 12, 11, 0, 0, 0);
         assert!(observed_delta_t_seconds_for_datetime(&after_observations).is_none());
         assert!(
             observed_delta_t_seconds_for_datetime(
-                &(after_observations + chrono::TimeDelta::days(1))
+                &(after_observations + SignedDuration::from_hours(24))
             )
             .is_none()
         );
-        assert_eq!(FINAL_MONTH_DAILY_DELTA_T.len(), 17);
         assert!(
-            (FINAL_MONTH_DAILY_DELTA_T.first().unwrap() - OBSERVED_DELTA_T.last().unwrap()).abs()
+            (DAILY_DELTA_T.first().unwrap() - OBSERVED_DELTA_T.last().unwrap()).abs()
                 < f64::EPSILON
         );
     }

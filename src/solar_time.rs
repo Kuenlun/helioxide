@@ -12,7 +12,12 @@ use core::fmt;
 
 use crate::time::{SpaTimeError, validate_spa_time};
 
-use chrono::{DateTime, Datelike, MappedLocalTime, Offset, TimeDelta, TimeZone, Utc};
+use crate::time::SECONDS_PER_DAY;
+use jiff::{
+    SignedDuration, ZonedDateTime,
+    civil::{DateTime, Time},
+    tz::{Offset, TimeZone},
+};
 
 use crate::SpaDateTime;
 use crate::apparent::{aberration_correction, apparent_sun_longitude};
@@ -22,7 +27,7 @@ use crate::heliocentric::{
     earth_heliocentric_latitude, earth_heliocentric_longitude, earth_radius_vector,
 };
 use crate::julian::{
-    julian_day, julian_ephemeris_century, julian_ephemeris_day, julian_ephemeris_millennium,
+    julian_day_utc, julian_ephemeris_century, julian_ephemeris_day, julian_ephemeris_millennium,
 };
 use crate::nutation::nutation_in_longitude_and_obliquity;
 use crate::obliquity::true_obliquity_of_ecliptic;
@@ -39,7 +44,6 @@ pub const SUN_ELEVATION_AT_HORIZON_DEGREES: f64 =
 /// Earth's sidereal rotation rate `360.985647°/day` of equation A7.
 const EARTH_SIDEREAL_DAILY_ROTATION_DEGREES: f64 = 360.985_647;
 
-const SECONDS_PER_DAY: f64 = 86_400.0;
 const HALF_REVOLUTION_DEGREES: f64 = 180.0;
 const FULL_REVOLUTION_DEGREES: f64 = 360.0;
 
@@ -229,13 +233,13 @@ pub fn sunrise_or_sunset_time(
 /// with only one event. Events belong to the solar rotation around the selected
 /// transit and can cross a civil date boundary. `transit` is always populated.
 #[derive(Debug, Clone, PartialEq)]
-pub struct SolarDay<Tz: TimeZone> {
+pub struct SolarDay {
     /// Solar noon in the input timezone.
-    pub transit: DateTime<Tz>,
+    pub transit: ZonedDateTime,
     /// Sunrise in the input timezone, absent when no corresponding horizon crossing occurs.
-    pub sunrise: Option<DateTime<Tz>>,
+    pub sunrise: Option<ZonedDateTime>,
     /// Sunset in the input timezone, absent when no corresponding horizon crossing occurs.
-    pub sunset: Option<DateTime<Tz>>,
+    pub sunset: Option<ZonedDateTime>,
     /// Sun altitude at transit (degrees, in `[-90°, 90°]`). Equation A12.
     pub sun_transit_altitude: f64,
     /// `H'₁` at sunrise (degrees). Equation A11. `None` for polar day/night.
@@ -244,32 +248,17 @@ pub struct SolarDay<Tz: TimeZone> {
     pub sunset_hour_angle: Option<f64>,
 }
 
-impl<Tz: TimeZone> SolarDay<Tz> {
-    /// Refine the appendix A.2 event geometry on the actual event dates.
+impl SolarDay {
+    /// Find solar noon on the input's local date and the adjacent horizon crossings.
     ///
-    /// Horizon crossings are bracketed around the daily altitude maximum.
-    /// The position equations and three-point interpolation are retained,
-    /// with iterative refinement replacing the single A14 correction.
-    ///
-    /// `D₀` is the local civil date of `datetime` in its own timezone, and
-    /// the result is rendered on the same timezone. Pass a [`DateTime<Utc>`]
-    /// to anchor on the UTC civil day.
-    ///
-    /// `ΔT` is resolved via [`crate::delta_t::delta_t_seconds_for_datetime`]
-    /// (observed USNO value when available, polynomial approximation
-    /// otherwise). Reach for [`Self::compute_with_delta_t`] when a specific
-    /// `ΔT` is required, for example to reproduce NREL reference values.
-    ///
-    /// `observer.elevation`, `pressure` and `temperature` are unused:
-    /// appendix A.2 absorbs the horizon-level refraction into
-    /// [`SUN_ELEVATION_AT_HORIZON_DEGREES`].
-    ///
-    /// [`DateTime<Utc>`]: chrono::DateTime
+    /// The solver refines the three-day interpolation in appendix A.2 on the
+    /// actual event dates. It uses the standard horizon refraction and resolves
+    /// ΔT from [observations or polynomials](crate::delta_t).
     ///
     /// # Errors
     /// Returns [`SpaTimeError`] for unsupported UTC years, invalid delta T
     /// or unrepresentable event times.
-    pub fn compute(datetime: &SpaDateTime<Tz>, observer: Observer) -> Result<Self, SpaTimeError> {
+    pub fn compute(datetime: &SpaDateTime, observer: Observer) -> Result<Self, SpaTimeError> {
         let delta_t = crate::delta_t::delta_t_seconds_for_datetime(datetime.datetime());
         Self::compute_with_delta_t(datetime, delta_t, observer)
     }
@@ -285,17 +274,15 @@ impl<Tz: TimeZone> SolarDay<Tz> {
         reason = "Keep the parameter names and grouping used by the SPA equations."
     )]
     pub fn compute_with_delta_t(
-        datetime: &SpaDateTime<Tz>,
+        datetime: &SpaDateTime,
         delta_t_seconds: f64,
         observer: Observer,
     ) -> Result<Self, SpaTimeError> {
         validate_spa_time(datetime, delta_t_seconds)?;
-        let tz = datetime.datetime().timezone();
-        let utc_anchor = local_civil_day_anchor(datetime.datetime());
-        let datetime_at_anchor = datetime.with_datetime(utc_anchor);
-
-        // Step A.2.1: ν at the anchor.
-        let jd_0 = julian_day(&datetime_at_anchor);
+        let tz = datetime.datetime().time_zone();
+        let utc_anchor =
+            local_civil_day_anchor(datetime.datetime()).ok_or(SpaTimeError::EventOutOfRange)?;
+        let jd_0 = julian_day_utc(utc_anchor, datetime.dut1());
         let jde_0 = julian_ephemeris_day(jd_0, delta_t_seconds);
         let jce_0 = julian_ephemeris_century(jde_0);
         let jme_0 = julian_ephemeris_millennium(jce_0);
@@ -321,7 +308,7 @@ impl<Tz: TimeZone> SolarDay<Tz> {
 
         Self::from_events(
             utc_anchor,
-            &tz,
+            tz,
             observer.latitude(),
             transit_event,
             sunrise_event,
@@ -330,8 +317,8 @@ impl<Tz: TimeZone> SolarDay<Tz> {
     }
 
     fn from_events(
-        utc_anchor: DateTime<Utc>,
-        timezone: &Tz,
+        utc_anchor: DateTime,
+        timezone: &TimeZone,
         latitude: f64,
         transit_event: RefinedEvent,
         sunrise_event: Option<RefinedEvent>,
@@ -360,11 +347,11 @@ impl<Tz: TimeZone> SolarDay<Tz> {
     }
 }
 
-fn event_datetime<Tz: TimeZone>(
-    utc_anchor: DateTime<Utc>,
-    timezone: &Tz,
+fn event_datetime(
+    utc_anchor: DateTime,
+    timezone: &TimeZone,
     fraction_of_day: f64,
-) -> Result<DateTime<Tz>, SpaTimeError> {
+) -> Result<ZonedDateTime, SpaTimeError> {
     if !(-1.0_f64..=2.0_f64).contains(&fraction_of_day) {
         return Err(SpaTimeError::EventOutOfRange);
     }
@@ -375,9 +362,9 @@ fn event_datetime<Tz: TimeZone>(
             reason = "A validated fraction in [-1, 2] rounds to at most 172800000 milliseconds, within i64."
         )]
         let milliseconds = (fraction_of_day * (SECONDS_PER_DAY * 1000.0)).round() as i64;
-        utc_anchor.naive_utc().checked_add_signed(TimeDelta::milliseconds(milliseconds))
+        utc_anchor.checked_add(SignedDuration::from_millis(milliseconds)).ok()
     } else {
-        let anchor_jd = julian_day(&SpaDateTime::new(utc_anchor));
+        let anchor_jd = julian_day_utc(utc_anchor, 0.0);
         crate::julian::calendar_datetime(
             anchor_jd + fraction_of_day,
             crate::julian::CalendarPrecision::Milliseconds,
@@ -386,10 +373,7 @@ fn event_datetime<Tz: TimeZone>(
     crate::julian::project_calendar_datetime(naive, timezone).ok_or(SpaTimeError::EventOutOfRange)
 }
 
-impl<Tz: TimeZone> fmt::Display for SolarDay<Tz>
-where
-    DateTime<Tz>: fmt::Display,
-{
+impl fmt::Display for SolarDay {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.sunrise {
             Some(sunrise) => writeln!(f, "Sunrise:                {sunrise}")?,
@@ -602,24 +586,17 @@ fn interpolation_rate((minus, zero, plus): (f64, f64, f64), offset: f64) -> f64 
         .mul_add(offset, f64::midpoint(previous_difference, next_difference))
 }
 
-/// UTC anchor for the input local civil date.
-///
-/// DST corner cases:
-/// * `Ambiguous` (fall back over midnight): take the earliest representation.
-/// * `None` (skipped midnight): extrapolate the input instant's offset to midnight.
-fn local_civil_day_anchor<Tz: TimeZone>(datetime: &DateTime<Tz>) -> DateTime<Utc> {
-    let local_midnight = datetime.date_naive().and_time(chrono::NaiveTime::MIN);
-    match datetime.timezone().from_local_datetime(&local_midnight) {
-        MappedLocalTime::Single(t) | MappedLocalTime::Ambiguous(t, _) => t.with_timezone(&Utc),
-        MappedLocalTime::None => {
-            #[expect(
-                clippy::arithmetic_side_effects,
-                reason = "The caller validates UTC years -2000..=6000; a civil offset smaller than one day stays far inside Chrono's range."
-            )]
-            let anchor = local_midnight - datetime.offset().fix();
-            anchor.and_utc()
-        }
-    }
+// The earlier instant chooses the first midnight in a fold and applies
+// the post-transition offset when the clock skips midnight.
+fn local_civil_day_anchor(datetime: &ZonedDateTime) -> Option<DateTime> {
+    let midnight = datetime.date().to_datetime(Time::MIN);
+    datetime
+        .time_zone()
+        .to_ambiguous_timestamp(midnight)
+        .earlier()
+        .ok()
+        .map(|timestamp| Offset::UTC.to_datetime(timestamp))
+        .filter(|utc| !crate::julian::is_gregorian_reform_gap(utc.date()))
 }
 
 /// `(α, δ)` (degrees) at the given Julian Ephemeris Day.
@@ -656,12 +633,17 @@ mod tests {
         wrap_interpolation_difference,
     };
     use crate::spa::Observer;
+    use crate::test_fixtures::utc;
     use crate::test_fixtures::{
         REFERENCE_ELEVATION_METRES, REFERENCE_LATITUDE_DEGREES, REFERENCE_LONGITUDE_DEGREES,
         REFERENCE_PRESSURE_MILLIBARS, REFERENCE_TEMPERATURE_CELSIUS,
     };
     use crate::{SpaDateTime, julian};
-    use chrono::{TimeZone, Utc};
+    use jiff::{
+        SignedDuration, ZonedDateTime,
+        civil::{DateTime, date},
+        tz::{Offset, TimeZone},
+    };
 
     const REFERENCE_DELTA_T_SECONDS: f64 = 67.0;
 
@@ -693,11 +675,11 @@ mod tests {
         .unwrap()
     }
 
-    fn reference_datetime() -> SpaDateTime<Utc> {
-        SpaDateTime::new(Utc.with_ymd_and_hms(2003, 10, 17, 19, 30, 30).unwrap())
+    fn reference_datetime() -> SpaDateTime {
+        SpaDateTime::new(utc(2003, 10, 17, 19, 30, 30))
     }
 
-    fn reference_solar_day() -> SolarDay<Utc> {
+    fn reference_solar_day() -> SolarDay {
         SolarDay::compute_with_delta_t(
             &reference_datetime(),
             REFERENCE_DELTA_T_SECONDS,
@@ -709,28 +691,15 @@ mod tests {
     #[test]
     fn reference_site_events_use_their_actual_horizon_crossing_dates() {
         let day = reference_solar_day();
-        let utc_midnight = Utc.with_ymd_and_hms(2003, 10, 17, 0, 0, 0).unwrap();
-
-        // Transit: 18:46:04.97 UT.
-        let expected_transit = utc_midnight
-            + chrono::TimeDelta::seconds(67_564)
-            + chrono::TimeDelta::milliseconds(970);
-        assert!((day.transit - expected_transit).num_milliseconds().abs() < 50);
-
-        // Sunrise: 13:12:43.46 UT.
-        let sunrise = day.sunrise.unwrap();
-        let expected_sunrise = utc_midnight
-            + chrono::TimeDelta::seconds(47_563)
-            + chrono::TimeDelta::milliseconds(460);
-        assert!((sunrise - expected_sunrise).num_milliseconds().abs() < 50);
-
-        // Sunset on Oct 18 must use that day's coordinates: 00:18:51.74 UT.
-        let sunset = day.sunset.unwrap();
-        let expected_sunset = utc_midnight
-            + chrono::TimeDelta::days(1)
-            + chrono::TimeDelta::seconds(1_131)
-            + chrono::TimeDelta::milliseconds(740);
-        assert!((sunset - expected_sunset).num_milliseconds().abs() < 50);
+        // The setting crossing falls on October 18 UTC, beyond the example's UTC date.
+        for (event, instant, millis) in [
+            (day.sunrise.unwrap(), utc(2003, 10, 17, 13, 12, 43), 460),
+            (day.transit, utc(2003, 10, 17, 18, 46, 4), 970),
+            (day.sunset.unwrap(), utc(2003, 10, 18, 0, 18, 51), 740),
+        ] {
+            let expected = instant + SignedDuration::from_millis(millis);
+            assert!(event.duration_since(&expected).as_millis().abs() < 50);
+        }
     }
 
     #[test]
@@ -745,8 +714,9 @@ mod tests {
     #[test]
     fn solar_day_preserves_input_timezone() {
         let madrid_dt = SpaDateTime::new(
-            chrono_tz::Europe::Madrid
-                .with_ymd_and_hms(2003, 10, 17, 21, 30, 30)
+            date(2003, 10, 17)
+                .at(21, 30, 30, 0)
+                .in_tz("Europe/Madrid")
                 .unwrap(),
         );
         let day = SolarDay::compute_with_delta_t(
@@ -756,40 +726,36 @@ mod tests {
         )
         .unwrap();
 
-        let expected_sunrise = chrono_tz::Europe::Madrid
-            .with_ymd_and_hms(2003, 10, 17, 15, 12, 43)
-            .unwrap()
-            + chrono::TimeDelta::milliseconds(460);
-        assert!(
-            (day.sunrise.unwrap() - expected_sunrise)
-                .num_milliseconds()
-                .abs()
-                < 100
-        );
-
-        let expected_transit = chrono_tz::Europe::Madrid
-            .with_ymd_and_hms(2003, 10, 17, 20, 46, 4)
-            .unwrap()
-            + chrono::TimeDelta::milliseconds(970);
-        assert!((day.transit - expected_transit).num_milliseconds().abs() < 100);
-
-        let expected_sunset = chrono_tz::Europe::Madrid
-            .with_ymd_and_hms(2003, 10, 18, 2, 18, 51)
-            .unwrap()
-            + chrono::TimeDelta::milliseconds(740);
-        assert!(
-            (day.sunset.unwrap() - expected_sunset)
-                .num_milliseconds()
-                .abs()
-                < 100
-        );
+        for (event, expected) in [
+            (
+                day.sunrise.unwrap(),
+                date(2003, 10, 17).at(15, 12, 43, 460_000_000),
+            ),
+            (day.transit, date(2003, 10, 17).at(20, 46, 4, 970_000_000)),
+            (
+                day.sunset.unwrap(),
+                date(2003, 10, 18).at(2, 18, 51, 740_000_000),
+            ),
+        ] {
+            assert_eq!(event.time_zone(), madrid_dt.datetime().time_zone());
+            assert!(event.datetime().duration_since(expected).as_millis().abs() < 100);
+        }
     }
 
     #[test]
     fn solar_day_anchors_on_input_local_civil_date() {
-        let madrid = chrono_tz::Europe::Madrid;
-        let morning = SpaDateTime::new(madrid.with_ymd_and_hms(2003, 10, 17, 9, 0, 0).unwrap());
-        let early = SpaDateTime::new(madrid.with_ymd_and_hms(2003, 10, 17, 1, 0, 0).unwrap());
+        let morning = SpaDateTime::new(
+            date(2003, 10, 17)
+                .at(9, 0, 0, 0)
+                .in_tz("Europe/Madrid")
+                .unwrap(),
+        );
+        let early = SpaDateTime::new(
+            date(2003, 10, 17)
+                .at(1, 0, 0, 0)
+                .in_tz("Europe/Madrid")
+                .unwrap(),
+        );
         let day_morning = SolarDay::compute_with_delta_t(
             &morning,
             REFERENCE_DELTA_T_SECONDS,
@@ -800,22 +766,26 @@ mod tests {
             SolarDay::compute_with_delta_t(&early, REFERENCE_DELTA_T_SECONDS, reference_observer())
                 .unwrap();
         assert!(
-            (day_morning.transit - day_early.transit)
-                .num_milliseconds()
+            day_morning
+                .transit
+                .duration_since(&day_early.transit)
+                .as_millis()
                 .abs()
                 < 1_000,
         );
-        assert_eq!(
-            day_morning.transit.date_naive(),
-            chrono::NaiveDate::from_ymd_opt(2003, 10, 17).unwrap(),
-        );
+        assert_eq!(day_morning.transit.date(), date(2003, 10, 17),);
     }
 
     #[test]
     fn solar_day_handles_ambiguous_local_midnight_on_dst_fall_back() {
         // Azores fall back at 01:00 LST on 2003-10-26: midnight is ambiguous.
-        let azores = chrono_tz::Atlantic::Azores;
-        let dt = SpaDateTime::new(azores.with_ymd_and_hms(2003, 10, 26, 12, 0, 0).unwrap());
+
+        let dt = SpaDateTime::new(
+            date(2003, 10, 26)
+                .at(12, 0, 0, 0)
+                .in_tz("Atlantic/Azores")
+                .unwrap(),
+        );
         let observer = Observer::try_new(37.741, -25.668, 50.0, 1015.0, 18.0).unwrap();
         let day = SolarDay::compute_with_delta_t(&dt, REFERENCE_DELTA_T_SECONDS, observer).unwrap();
         assert!(day.sunrise.unwrap() < day.transit);
@@ -825,11 +795,16 @@ mod tests {
     #[test]
     fn solar_day_handles_skipped_local_midnight_on_dst_spring_forward() {
         // Sao_Paulo sprang forward at midnight 2017-10-15: no UT representation.
-        let sao_paulo = chrono_tz::America::Sao_Paulo;
-        let dt = SpaDateTime::new(sao_paulo.with_ymd_and_hms(2017, 10, 15, 12, 0, 0).unwrap());
+
+        let dt = SpaDateTime::new(
+            date(2017, 10, 15)
+                .at(12, 0, 0, 0)
+                .in_tz("America/Sao_Paulo")
+                .unwrap(),
+        );
         assert_eq!(
-            super::local_civil_day_anchor(dt.datetime()),
-            Utc.with_ymd_and_hms(2017, 10, 15, 2, 0, 0).unwrap()
+            super::local_civil_day_anchor(dt.datetime()).unwrap(),
+            date(2017, 10, 15).at(2, 0, 0, 0)
         );
         let observer = Observer::try_new(-23.533, -46.625, 760.0, 1010.0, 22.0).unwrap();
         let day = SolarDay::compute_with_delta_t(&dt, REFERENCE_DELTA_T_SECONDS, observer).unwrap();
@@ -851,7 +826,7 @@ mod tests {
             reference_observer(),
         )
         .unwrap();
-        let shift_ms = (with_dut1.transit - zero.transit).num_milliseconds();
+        let shift_ms = with_dut1.transit.duration_since(&zero.transit).as_millis();
         // UT1 leads UTC by DUT1, so the UTC clock reads the event earlier.
         assert!((shift_ms - -500).abs() < 50);
     }
@@ -859,7 +834,7 @@ mod tests {
     #[test]
     fn solar_day_polar_night_returns_none() {
         let polar = Observer::try_new(80.0, 0.0, 0.0, 1010.0, -20.0).unwrap();
-        let solstice = SpaDateTime::new(Utc.with_ymd_and_hms(2026, 12, 21, 12, 0, 0).unwrap());
+        let solstice = SpaDateTime::new(utc(2026, 12, 21, 12, 0, 0));
         let day = SolarDay::compute_with_delta_t(&solstice, 70.0, polar).unwrap();
         assert!(day.sunrise.is_none());
         assert!(day.sunset.is_none());
@@ -868,7 +843,7 @@ mod tests {
     #[test]
     fn solar_day_polar_day_returns_none() {
         let polar = Observer::try_new(80.0, 0.0, 0.0, 1010.0, 0.0).unwrap();
-        let solstice = SpaDateTime::new(Utc.with_ymd_and_hms(2026, 6, 21, 12, 0, 0).unwrap());
+        let solstice = SpaDateTime::new(utc(2026, 6, 21, 12, 0, 0));
         let day = SolarDay::compute_with_delta_t(&solstice, 70.0, polar).unwrap();
         assert!(day.sunrise.is_none());
         assert!(day.sunset.is_none());
@@ -1099,19 +1074,13 @@ mod tests {
     #[test]
     fn solar_day_places_sunrise_on_previous_utc_date_for_east_observer() {
         let observer = Observer::try_new(-33.8, 150.0, 0.0, 1010.0, 18.0).unwrap();
-        let utc_noon = SpaDateTime::new(Utc.with_ymd_and_hms(2026, 3, 20, 12, 0, 0).unwrap());
+        let utc_noon = SpaDateTime::new(utc(2026, 3, 20, 12, 0, 0));
         let day = SolarDay::compute_with_delta_t(&utc_noon, 70.0, observer).unwrap();
         let sunrise = day.sunrise.unwrap();
         assert!(sunrise < day.transit);
         assert!(day.transit < day.sunset.unwrap());
-        assert_eq!(
-            sunrise.date_naive(),
-            chrono::NaiveDate::from_ymd_opt(2026, 3, 19).unwrap(),
-        );
-        assert_eq!(
-            day.transit.date_naive(),
-            chrono::NaiveDate::from_ymd_opt(2026, 3, 20).unwrap(),
-        );
+        assert_eq!(sunrise.date(), date(2026, 3, 19),);
+        assert_eq!(day.transit.date(), date(2026, 3, 20),);
     }
 
     #[test]
@@ -1125,8 +1094,8 @@ mod tests {
 
     #[test]
     fn solar_day_display_marks_polar_for_missing_events() {
-        let transit = Utc.with_ymd_and_hms(2026, 12, 21, 12, 0, 0).unwrap();
-        let polar_day = SolarDay::<Utc> {
+        let transit = utc(2026, 12, 21, 12, 0, 0);
+        let polar_day = SolarDay {
             transit,
             sunrise: None,
             sunset: None,
@@ -1142,33 +1111,33 @@ mod tests {
 
     #[test]
     fn solar_day_display_propagates_writer_errors() {
-        let transit = Utc.with_ymd_and_hms(2026, 6, 21, 12, 0, 0).unwrap();
+        let transit = utc(2026, 6, 21, 12, 0, 0);
         let configurations = [
-            SolarDay::<Utc> {
-                transit,
-                sunrise: Some(transit - chrono::TimeDelta::hours(6)),
-                sunset: Some(transit + chrono::TimeDelta::hours(6)),
+            SolarDay {
+                transit: transit.clone(),
+                sunrise: Some(&transit - SignedDuration::from_hours(6)),
+                sunset: Some(&transit + SignedDuration::from_hours(6)),
                 sun_transit_altitude: 65.0,
                 sunrise_hour_angle: Some(-90.0_f64),
                 sunset_hour_angle: Some(90.0_f64),
             },
-            SolarDay::<Utc> {
-                transit,
+            SolarDay {
+                transit: transit.clone(),
                 sunrise: None,
-                sunset: Some(transit + chrono::TimeDelta::hours(6)),
+                sunset: Some(&transit + SignedDuration::from_hours(6)),
                 sun_transit_altitude: 65.0,
                 sunrise_hour_angle: None,
                 sunset_hour_angle: Some(90.0_f64),
             },
-            SolarDay::<Utc> {
-                transit,
-                sunrise: Some(transit - chrono::TimeDelta::hours(6)),
+            SolarDay {
+                transit: transit.clone(),
+                sunrise: Some(&transit - SignedDuration::from_hours(6)),
                 sunset: None,
                 sun_transit_altitude: 65.0,
                 sunrise_hour_angle: Some(-90.0_f64),
                 sunset_hour_angle: None,
             },
-            SolarDay::<Utc> {
+            SolarDay {
                 transit,
                 sunrise: None,
                 sunset: None,
@@ -1198,24 +1167,33 @@ mod tests {
     }
 
     #[test]
+    fn midnight_in_the_reform_gap_cannot_anchor_events() {
+        let local = utc(1582, 10, 15, 12, 0, 0)
+            .with_time_zone(TimeZone::fixed(Offset::from_hours(2).unwrap()));
+        assert_eq!(
+            SolarDay::compute(&SpaDateTime::new(local), reference_observer()),
+            Err(crate::SpaTimeError::EventOutOfRange)
+        );
+    }
+
+    #[test]
     fn event_datetime_rejects_invalid_fractions_and_date_overflow() {
         use super::event_datetime;
         use crate::SpaTimeError;
-        use chrono::DateTime;
 
-        let anchor = Utc.with_ymd_and_hms(2026, 5, 18, 0, 0, 0).unwrap();
+        let anchor = date(2026, 5, 18).at(0, 0, 0, 0);
         for fraction in [f64::NAN, f64::INFINITY, -1.001_f64, 2.001_f64] {
             assert_eq!(
-                event_datetime(anchor, &Utc, fraction),
+                event_datetime(anchor, &TimeZone::UTC, fraction),
                 Err(SpaTimeError::EventOutOfRange)
             );
         }
         assert_eq!(
-            event_datetime(DateTime::<Utc>::MAX_UTC, &Utc, 1.0),
+            event_datetime(DateTime::MAX, &TimeZone::UTC, 1.0),
             Err(SpaTimeError::EventOutOfRange)
         );
         assert_eq!(
-            event_datetime(DateTime::<Utc>::MIN_UTC, &Utc, -1.0),
+            event_datetime(DateTime::MIN, &TimeZone::UTC, -1.0),
             Err(SpaTimeError::EventOutOfRange)
         );
     }
@@ -1225,7 +1203,7 @@ mod tests {
         use super::RefinedEvent;
         use crate::SpaTimeError;
 
-        let anchor = Utc.with_ymd_and_hms(2026, 5, 18, 0, 0, 0).unwrap();
+        let anchor = date(2026, 5, 18).at(0, 0, 0, 0);
         let event = RefinedEvent {
             fraction_of_day: 0.5,
             local_hour_angle: 0.0,
@@ -1241,7 +1219,7 @@ mod tests {
             (event, Some(event), Some(invalid)),
         ] {
             assert_eq!(
-                SolarDay::from_events(anchor, &Utc, 0.0, transit, sunrise, sunset),
+                SolarDay::from_events(anchor, &TimeZone::UTC, 0.0, transit, sunrise, sunset),
                 Err(SpaTimeError::EventOutOfRange)
             );
         }
@@ -1249,13 +1227,12 @@ mod tests {
 
     #[test]
     fn polar_transition_returns_only_the_crossing_that_exists() {
-        let date = SpaDateTime::new(Utc.with_ymd_and_hms(2026, 5, 18, 12, 0, 0).unwrap());
+        let date = SpaDateTime::new(utc(2026, 5, 18, 12, 0, 0));
         let observer = Observer::try_at_sea_level_isa(69.6492, 18.9553).unwrap();
         let day = SolarDay::compute_with_delta_t(&date, 69.1, observer).unwrap();
         let sunrise = day.sunrise.unwrap();
-        let expected = Utc.with_ymd_and_hms(2026, 5, 17, 22, 51, 31).unwrap()
-            + chrono::TimeDelta::milliseconds(923);
-        assert!((sunrise - expected).num_milliseconds().abs() < 500);
+        let expected = utc(2026, 5, 17, 22, 51, 31) + SignedDuration::from_millis(923);
+        assert!(sunrise.duration_since(&expected).as_millis().abs() < 500);
         assert!(day.sunset.is_none());
     }
 
@@ -1263,13 +1240,12 @@ mod tests {
     fn an_event_crossing_utc_midnight_uses_its_actual_solar_coordinates() {
         use crate::SolarPosition;
 
-        let date = SpaDateTime::new(Utc.with_ymd_and_hms(2026, 3, 20, 12, 0, 0).unwrap());
+        let date = SpaDateTime::new(utc(2026, 3, 20, 12, 0, 0));
         let observer = Observer::try_at_sea_level_isa(-33.8, 150.0).unwrap();
         let day = SolarDay::compute_with_delta_t(&date, 70.0, observer).unwrap();
         let sunrise = day.sunrise.unwrap();
-        let expected = Utc.with_ymd_and_hms(2026, 3, 19, 20, 2, 47).unwrap()
-            + chrono::TimeDelta::milliseconds(659);
-        assert!((sunrise - expected).num_milliseconds().abs() < 50);
+        let expected = utc(2026, 3, 19, 20, 2, 47) + SignedDuration::from_millis(659);
+        assert!(sunrise.duration_since(&expected).as_millis().abs() < 50);
         let position =
             SolarPosition::compute_with_delta_t(&SpaDateTime::new(sunrise), 70.0, observer)
                 .unwrap();
@@ -1281,7 +1257,7 @@ mod tests {
         assert!((altitude - SUN_ELEVATION_AT_HORIZON_DEGREES).abs() < 0.0003_f64);
     }
 
-    fn position_altitude(datetime: chrono::DateTime<Utc>, observer: Observer) -> f64 {
+    fn position_altitude(datetime: ZonedDateTime, observer: Observer) -> f64 {
         let position =
             crate::SolarPosition::compute_with_delta_t(&SpaDateTime::new(datetime), 69.1, observer)
                 .unwrap();
@@ -1294,9 +1270,9 @@ mod tests {
 
     #[test]
     fn reported_crossings_match_solar_positions_throughout_the_year() {
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap();
+        let start = utc(2026, 1, 1, 12, 0, 0);
         for day in 0..365 {
-            let datetime = SpaDateTime::new(start + chrono::TimeDelta::days(day));
+            let datetime = SpaDateTime::new(&start + SignedDuration::from_hours(day * 24));
             for latitude in [
                 -90.0_f64,
                 -89.9_f64,
@@ -1316,15 +1292,15 @@ mod tests {
                 let events = SolarDay::compute_with_delta_t(&datetime, 69.1, observer).unwrap();
                 for (instant, rising) in [(events.sunrise, true), (events.sunset, false)] {
                     if let Some(instant) = instant {
-                        let altitude = position_altitude(instant, observer);
+                        let altitude = position_altitude(instant.clone(), observer);
                         assert!(
                             (altitude - SUN_ELEVATION_AT_HORIZON_DEGREES).abs() < 0.0003_f64,
                             "{instant} at {latitude}: {altitude}"
                         );
                         let before =
-                            position_altitude(instant - chrono::TimeDelta::minutes(1), observer);
+                            position_altitude(&instant - SignedDuration::from_mins(1), observer);
                         let after =
-                            position_altitude(instant + chrono::TimeDelta::minutes(1), observer);
+                            position_altitude(&instant + SignedDuration::from_mins(1), observer);
                         assert_eq!(after > before, rising, "{instant} at {latitude}");
                     }
                 }
@@ -1336,19 +1312,18 @@ mod tests {
     fn event_dates_respect_calendar_carries_and_unrepresentable_labels() {
         use super::event_datetime;
         use crate::SpaTimeError;
-        use chrono::FixedOffset;
 
-        let last_julian = Utc.with_ymd_and_hms(1582, 10, 4, 0, 0, 0).unwrap();
+        let last_julian = date(1582, 10, 4).at(0, 0, 0, 0);
         assert_eq!(
-            event_datetime(last_julian, &Utc, 1.0).unwrap(),
-            Utc.with_ymd_and_hms(1582, 10, 15, 0, 0, 0).unwrap()
+            event_datetime(last_julian, &TimeZone::UTC, 1.0).unwrap(),
+            utc(1582, 10, 15, 0, 0, 0)
         );
-        let julian_leap_eve = Utc.with_ymd_and_hms(-1000, 2, 28, 0, 0, 0).unwrap();
+        let julian_leap_eve = date(-1000, 2, 28).at(0, 0, 0, 0);
         assert_eq!(
-            event_datetime(julian_leap_eve, &Utc, 1.0),
+            event_datetime(julian_leap_eve, &TimeZone::UTC, 1.0),
             Err(SpaTimeError::EventOutOfRange)
         );
-        let offset = FixedOffset::east_opt(14 * 3600).unwrap();
+        let offset = TimeZone::fixed(Offset::from_hours(14).unwrap());
         assert_eq!(
             event_datetime(last_julian, &offset, 0.5),
             Err(SpaTimeError::EventOutOfRange)

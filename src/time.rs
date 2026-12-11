@@ -4,7 +4,7 @@
 
 //! Time inputs for the SPA pipeline.
 
-use chrono::{DateTime, Datelike, TimeZone};
+use jiff::{ZonedDateTime, civil::DateTime, tz::Offset};
 use thiserror::Error;
 
 /// IERS bound on `|DUT1| < 1 s` (leap seconds keep UT1 within this band).
@@ -16,7 +16,9 @@ pub const MIN_SPA_YEAR: i32 = -2000;
 pub const MAX_SPA_YEAR: i32 = 6000;
 /// One day bounds the TT shift while retaining the polynomial estimates
 /// throughout the SPA year range, including ancient dates.
-pub const MAX_ABS_DELTA_T_SECONDS: f64 = 86_400.0;
+pub const MAX_ABS_DELTA_T_SECONDS: f64 = SECONDS_PER_DAY;
+
+pub(crate) const SECONDS_PER_DAY: f64 = 86_400.0;
 
 /// Invalid time input or unrepresentable solar event.
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -38,15 +40,13 @@ pub enum SpaTimeError {
     EventOutOfRange,
 }
 
-pub(crate) fn validate_spa_time<Tz: TimeZone>(
-    datetime: &SpaDateTime<Tz>,
-    delta_t: f64,
-) -> Result<(), SpaTimeError> {
-    let year = datetime.datetime().naive_utc().year();
+pub(crate) fn validate_spa_time(datetime: &SpaDateTime, delta_t: f64) -> Result<(), SpaTimeError> {
+    let utc = datetime.utc();
+    let year = i32::from(utc.year());
     if !(MIN_SPA_YEAR..=MAX_SPA_YEAR).contains(&year) {
         return Err(SpaTimeError::YearOutOfRange(year));
     }
-    if crate::julian::is_gregorian_reform_gap(datetime.datetime().naive_utc().date()) {
+    if crate::julian::is_gregorian_reform_gap(utc.date()) {
         return Err(SpaTimeError::GregorianReformGap);
     }
     if !(-MAX_ABS_DELTA_T_SECONDS..=MAX_ABS_DELTA_T_SECONDS).contains(&delta_t) {
@@ -58,18 +58,17 @@ pub(crate) fn validate_spa_time<Tz: TimeZone>(
 /// Instant tagged with `DUT1 = UT1 − UTC` (seconds).
 ///
 /// Default DUT1 is `0`. Use [`Self::try_new`] to attach an IERS value.
-/// This wrapper accepts Chrono's date range for calendar conversions.
-/// The solar orchestrators separately enforce the SPA year and delta-T limits.
+/// Solar calculations validate the UTC year and ΔT before evaluating SPA.
 #[derive(Debug, Clone, PartialEq)]
-pub struct SpaDateTime<Tz: TimeZone> {
-    datetime: DateTime<Tz>,
+pub struct SpaDateTime {
+    datetime: ZonedDateTime,
     dut1: f64,
 }
 
-impl<Tz: TimeZone> SpaDateTime<Tz> {
+impl SpaDateTime {
     /// Build with `dut1 = 0`.
     #[must_use]
-    pub const fn new(datetime: DateTime<Tz>) -> Self {
+    pub const fn new(datetime: ZonedDateTime) -> Self {
         Self {
             datetime,
             dut1: 0.0,
@@ -78,7 +77,7 @@ impl<Tz: TimeZone> SpaDateTime<Tz> {
 
     /// # Errors
     /// [`SpaTimeError::Dut1OutOfRange`] if `dut1` is non-finite or `|dut1| >= 1`.
-    pub fn try_new(datetime: DateTime<Tz>, dut1: f64) -> Result<Self, SpaTimeError> {
+    pub fn try_new(datetime: ZonedDateTime, dut1: f64) -> Result<Self, SpaTimeError> {
         Self::new(datetime).try_with_dut1(dut1)
     }
 
@@ -92,9 +91,13 @@ impl<Tz: TimeZone> SpaDateTime<Tz> {
         Ok(self)
     }
 
-    /// Civil instant and its timezone.
+    pub(crate) fn utc(&self) -> DateTime {
+        Offset::UTC.to_datetime(self.datetime.timestamp())
+    }
+
+    /// Civil instant and its time zone.
     #[must_use]
-    pub const fn datetime(&self) -> &DateTime<Tz> {
+    pub const fn datetime(&self) -> &ZonedDateTime {
         &self.datetime
     }
 
@@ -104,21 +107,18 @@ impl<Tz: TimeZone> SpaDateTime<Tz> {
         self.dut1
     }
 
-    /// Swap the wall-clock instant, preserving DUT1 (already validated on `self`).
+    /// Change the instant while retaining DUT1.
     #[must_use]
-    pub const fn with_datetime<NewTz: TimeZone>(
-        &self,
-        datetime: DateTime<NewTz>,
-    ) -> SpaDateTime<NewTz> {
-        SpaDateTime {
+    pub const fn with_datetime(&self, datetime: ZonedDateTime) -> Self {
+        Self {
             datetime,
             dut1: self.dut1,
         }
     }
 }
 
-impl<Tz: TimeZone> From<DateTime<Tz>> for SpaDateTime<Tz> {
-    fn from(datetime: DateTime<Tz>) -> Self {
+impl From<ZonedDateTime> for SpaDateTime {
+    fn from(datetime: ZonedDateTime) -> Self {
         Self::new(datetime)
     }
 }
@@ -127,10 +127,11 @@ impl<Tz: TimeZone> From<DateTime<Tz>> for SpaDateTime<Tz> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use crate::test_fixtures::utc;
+    use jiff::{Timestamp, tz::TimeZone};
 
-    fn dt() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 5, 9, 12, 9, 30).unwrap()
+    fn dt() -> ZonedDateTime {
+        utc(2026, 5, 9, 12, 9, 30)
     }
 
     #[test]
@@ -174,7 +175,7 @@ mod tests {
 
     #[test]
     fn from_datetime_equals_new() {
-        let via_into: SpaDateTime<Utc> = dt().into();
+        let via_into: SpaDateTime = dt().into();
         assert_eq!(SpaDateTime::new(dt()), via_into);
     }
 
@@ -198,19 +199,19 @@ mod tests {
     )]
     fn with_datetime_preserves_dut1_and_swaps_instant() {
         let original = SpaDateTime::try_new(dt(), 0.25).unwrap();
-        let new_instant = Utc.with_ymd_and_hms(2030, 1, 2, 3, 4, 5).unwrap();
-        let retargeted = original.with_datetime(new_instant);
+        let new_instant = utc(2030, 1, 2, 3, 4, 5);
+        let retargeted = original.with_datetime(new_instant.clone());
         assert_eq!(retargeted.dut1(), 0.25_f64);
         assert_eq!(retargeted.datetime(), &new_instant);
     }
 
     #[test]
-    fn solar_orchestrators_reject_unsupported_dates_and_non_finite_delta_t() {
+    fn solar_calculations_reject_unsupported_dates_and_non_finite_delta_t() {
         use crate::{Observer, SolarDay, SolarPosition};
 
         let observer = Observer::try_at_sea_level_isa(0.0, -179.0).unwrap();
-        for invalid in [DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC] {
-            let datetime = SpaDateTime::new(invalid);
+        for invalid in [Timestamp::MIN, Timestamp::MAX] {
+            let datetime = SpaDateTime::new(invalid.to_zoned_datetime(TimeZone::UTC));
             assert!(matches!(
                 SolarPosition::compute(&datetime, observer),
                 Err(SpaTimeError::YearOutOfRange(_))
@@ -245,7 +246,8 @@ mod tests {
 
         let observer = Observer::try_at_sea_level_isa(0.0, 0.0).unwrap();
         for year in [MIN_SPA_YEAR, MAX_SPA_YEAR] {
-            let datetime = SpaDateTime::new(Utc.with_ymd_and_hms(year, 1, 1, 12, 0, 0).unwrap());
+            let year = i16::try_from(year).unwrap();
+            let datetime = SpaDateTime::new(utc(year, 1, 1, 12, 0, 0));
             assert!(
                 SolarPosition::compute(&datetime, observer)
                     .unwrap()

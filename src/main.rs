@@ -11,9 +11,8 @@
 
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
-use chrono::Utc;
-use chrono_tz::Tz;
 use helioxide::{Observer, SolarDay, SolarPosition, SpaDateTime, Surface};
+use jiff::Timestamp;
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[expect(
@@ -23,10 +22,10 @@ use helioxide::{Observer, SolarDay, SolarPosition, SpaDateTime, Surface};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let observer = Observer::try_new(38.346_02, -0.490_68, 3.0, 1015.0, 18.0)?;
     let surface = Surface::try_new(observer.latitude(), 0.0)?;
-    let now = SpaDateTime::new(Utc::now().with_timezone(&Tz::Europe__Madrid));
+    let now = SpaDateTime::new(Timestamp::now().in_tz("Europe/Madrid")?);
     let position = SolarPosition::compute(&now, observer)?;
     let day = SolarDay::compute(&now, observer)?;
-    println!("Now: {now:?}");
+    println!("Now: {}", now.datetime());
     println!("{position}");
     println!(
         "Surface incidence angle I: {}°",
