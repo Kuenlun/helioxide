@@ -37,75 +37,19 @@ pub const fn topocentric_local_hour_angle(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::{observer_local_hour_angle, topocentric_local_hour_angle};
-    use crate::apparent::{aberration_correction, apparent_sun_longitude};
-    use crate::equatorial::{geocentric_declination, geocentric_right_ascension};
-    use crate::geocentric::{geocentric_latitude, geocentric_longitude};
-    use crate::heliocentric::{
-        earth_heliocentric_latitude, earth_heliocentric_longitude, earth_radius_vector,
-    };
-    use crate::nutation::nutation_in_longitude_and_obliquity;
-    use crate::obliquity::true_obliquity_of_ecliptic;
-    use crate::parallax::{equatorial_horizontal_parallax, topocentric_equatorial_coordinates};
-    use crate::sidereal::{apparent_sidereal_time, mean_sidereal_time};
     use crate::test_fixtures::{
-        REFERENCE_ELEVATION_METRES, REFERENCE_LATITUDE_DEGREES, REFERENCE_LONGITUDE_DEGREES,
-        reference_jce, reference_jd, reference_jme,
+        GEOCENTRIC_RIGHT_ASCENSION, LOCAL_HOUR_ANGLE, REFERENCE_LONGITUDE_DEGREES,
+        TOPOCENTRIC_HOUR_ANGLE,
     };
-
-    fn reference_nu_and_alpha() -> (f64, f64) {
-        let jd = reference_jd();
-        let jce = reference_jce();
-        let jme = reference_jme();
-
-        let (delta_psi, delta_epsilon) = nutation_in_longitude_and_obliquity(jce);
-        let epsilon = true_obliquity_of_ecliptic(jme, delta_epsilon);
-        let nu = apparent_sidereal_time(mean_sidereal_time(jd), delta_psi, epsilon);
-
-        let theta = geocentric_longitude(earth_heliocentric_longitude(jme));
-        let beta = geocentric_latitude(earth_heliocentric_latitude(jme));
-        let delta_tau = aberration_correction(earth_radius_vector(jme));
-        let lambda = apparent_sun_longitude(theta, delta_psi, delta_tau);
-        let alpha = geocentric_right_ascension(lambda, beta, epsilon);
-
-        (nu, alpha)
-    }
-
-    fn reference_h_and_delta_alpha() -> (f64, f64) {
-        let jd = reference_jd();
-        let jce = reference_jce();
-        let jme = reference_jme();
-
-        let (delta_psi, delta_epsilon) = nutation_in_longitude_and_obliquity(jce);
-        let epsilon = true_obliquity_of_ecliptic(jme, delta_epsilon);
-        let nu = apparent_sidereal_time(mean_sidereal_time(jd), delta_psi, epsilon);
-
-        let theta = geocentric_longitude(earth_heliocentric_longitude(jme));
-        let beta = geocentric_latitude(earth_heliocentric_latitude(jme));
-        let r = earth_radius_vector(jme);
-        let delta_tau = aberration_correction(r);
-        let lambda = apparent_sun_longitude(theta, delta_psi, delta_tau);
-
-        let alpha = geocentric_right_ascension(lambda, beta, epsilon);
-        let delta = geocentric_declination(lambda, beta, epsilon);
-        let h = observer_local_hour_angle(nu, REFERENCE_LONGITUDE_DEGREES, alpha);
-        let xi = equatorial_horizontal_parallax(r);
-        let topocentric = topocentric_equatorial_coordinates(
-            alpha,
-            delta,
-            h,
-            xi,
-            REFERENCE_LATITUDE_DEGREES,
-            REFERENCE_ELEVATION_METRES,
-        );
-
-        (h, topocentric.parallax_in_right_ascension)
-    }
 
     #[test]
     fn observer_local_hour_angle_matches_table_a5_1() {
-        let (nu, alpha) = reference_nu_and_alpha();
-        let h = observer_local_hour_angle(nu, -105.1786, alpha);
-        assert!((h - 11.105_900).abs() < 1e-4_f64);
+        let h = observer_local_hour_angle(
+            318.511_910,
+            REFERENCE_LONGITUDE_DEGREES,
+            GEOCENTRIC_RIGHT_ASCENSION,
+        );
+        assert!((h - LOCAL_HOUR_ANGLE).abs() < 1e-4_f64);
     }
 
     #[test]
@@ -155,9 +99,9 @@ mod tests {
 
     #[test]
     fn topocentric_local_hour_angle_matches_table_a5_1() {
-        let (h, delta_alpha) = reference_h_and_delta_alpha();
-        let h_prime = topocentric_local_hour_angle(h, delta_alpha);
-        assert!((h_prime - 11.106_29).abs() < 1e-4_f64);
+        let delta_alpha = 202.227_04_f64 - GEOCENTRIC_RIGHT_ASCENSION;
+        let h_prime = topocentric_local_hour_angle(LOCAL_HOUR_ANGLE, delta_alpha);
+        assert!((h_prime - TOPOCENTRIC_HOUR_ANGLE).abs() < 1e-4_f64);
     }
 
     #[test]

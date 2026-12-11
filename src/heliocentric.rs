@@ -4,8 +4,12 @@
 
 //! Earth heliocentric longitude (`L`), latitude (`B`) and radius vector (`R`).
 //! Section 3.2, equations 9 to 11, Table A4.2.
+//!
+//! Use Julian ephemeris millennia (`jme`) within the SPA calendar (years
+//! −2000 to 6000). The periodic reduction assumes this range.
 
 use crate::helper::limit_degrees;
+use crate::periodic::{LANES, Lanes, cosine, mul_add, multiply_add};
 use tables::{B_TERMS, L_TERMS, R_TERMS};
 
 /// Earth heliocentric longitude `L` (degrees), wrapped into `[0°, 360°)`.
@@ -26,21 +30,89 @@ pub fn earth_radius_vector(jme: f64) -> f64 {
     evaluate_periodic_series(&R_TERMS, jme)
 }
 
-/// `Σ Aᵢ · cos(Bᵢ + Cᵢ · JME)` over the rows of one A4.2 sub-block.
+#[derive(Clone, Copy)]
+struct Block {
+    amplitude: Lanes,
+    phase: Lanes,
+    frequency: Lanes,
+}
+
+struct Subseries {
+    ordered: bool,
+    blocks: &'static [Block],
+    #[cfg(test)]
+    rows: &'static [[f64; 3]],
+}
+
+// Keep the published table in row order, but load four amplitudes, phases
+// and frequencies at a time. Zero amplitudes pad the final block.
+#[expect(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "Const evaluation checks the table length, block indices and counters."
+)]
+const fn pack<const N: usize>(rows: &[[f64; 3]]) -> [Block; N] {
+    let mut blocks = [Block {
+        amplitude: [0.0_f64; LANES],
+        phase: [0.0_f64; LANES],
+        frequency: [0.0_f64; LANES],
+    }; N];
+    let mut i = 0;
+    while i < rows.len() {
+        let [a, b, c] = rows[i];
+        let block = &mut blocks[i / LANES];
+        let lane = i % LANES;
+        block.amplitude[lane] = a;
+        block.phase[lane] = b;
+        block.frequency[lane] = c;
+        i += 1;
+    }
+    blocks
+}
+
+macro_rules! packed {
+    ($rows:ident) => {
+        Subseries {
+            blocks: &pack::<{ $rows.len().div_ceil(LANES) }>($rows),
+            ordered: false,
+            #[cfg(test)]
+            rows: $rows,
+        }
+    };
+}
+
+/// `Σ Aᵢ · cos(Bᵢ + Cᵢ · JME)` over one A4.2 sub-block.
 #[inline]
-#[must_use]
-fn periodic_subseries_sum(rows: &[[f64; 3]], jme: f64) -> f64 {
-    rows.iter()
-        .map(|&[a, b, c]| a * c.mul_add(jme, b).cos())
-        .sum()
+fn periodic_subseries_sum(terms: &Subseries, jme: f64) -> f64 {
+    let time = [jme; LANES];
+    let cosines = |block: &Block| mul_add(block.frequency, time, block.phase).map(cosine);
+    if terms.ordered {
+        // The large constant term in L1 makes the worked example sensitive
+        // to summation order. Accumulate that subseries in table order.
+        let mut sum = 0.0_f64;
+        for block in terms.blocks {
+            let products = block
+                .amplitude
+                .into_iter()
+                .zip(cosines(block))
+                .map(|(a, value)| a * value);
+            sum = products.fold(sum, |acc, term| acc + term);
+        }
+        return sum;
+    }
+    let mut sums = [0.0_f64; LANES];
+    for block in terms.blocks {
+        sums = mul_add(block.amplitude, cosines(block), sums);
+    }
+    sums.into_iter().sum()
 }
 
 /// `(S₀ + S₁·JME + … + Sₙ·JMEⁿ) / 10⁸` via Horner, equations 10 and 11.
 #[inline]
 #[must_use]
-fn evaluate_periodic_series(subseries: &[&[[f64; 3]]], jme: f64) -> f64 {
+fn evaluate_periodic_series(subseries: &[Subseries], jme: f64) -> f64 {
     subseries.iter().rev().fold(0.0_f64, |acc, rows| {
-        acc.mul_add(jme, periodic_subseries_sum(rows, jme))
+        multiply_add(acc, jme, periodic_subseries_sum(rows, jme))
     }) / 1.0e8
 }
 
@@ -51,6 +123,7 @@ fn evaluate_periodic_series(subseries: &[&[[f64; 3]]], jme: f64) -> f64 {
     reason = "Preserve the published SPA table coefficients and their printed precision."
 )]
 mod tables {
+    use super::{LANES, Subseries, pack};
     const L0: &[[f64; 3]] = &[
         [175347046.0, 0.0, 0.0],
         [3341656.0, 4.6692568, 6283.07585],
@@ -196,7 +269,17 @@ mod tables {
 
     const L5: &[[f64; 3]] = &[[1.0, 3.14, 0.0]];
 
-    pub(super) const L_TERMS: [&[[f64; 3]]; 6] = [L0, L1, L2, L3, L4, L5];
+    pub(super) const L_TERMS: [Subseries; 6] = [
+        packed!(L0),
+        Subseries {
+            ordered: true,
+            ..packed!(L1)
+        },
+        packed!(L2),
+        packed!(L3),
+        packed!(L4),
+        packed!(L5),
+    ];
 
     const B0: &[[f64; 3]] = &[
         [280.0, 3.199, 84334.662],
@@ -208,7 +291,7 @@ mod tables {
 
     const B1: &[[f64; 3]] = &[[9.0, 3.9, 5507.55], [6.0, 1.73, 5223.69]];
 
-    pub(super) const B_TERMS: [&[[f64; 3]]; 2] = [B0, B1];
+    pub(super) const B_TERMS: [Subseries; 2] = [packed!(B0), packed!(B1)];
 
     const R0: &[[f64; 3]] = &[
         [100013989.0, 0.0, 0.0],
@@ -279,7 +362,13 @@ mod tables {
 
     const R4: &[[f64; 3]] = &[[4.0, 2.56, 6283.08]];
 
-    pub(super) const R_TERMS: [&[[f64; 3]]; 5] = [R0, R1, R2, R3, R4];
+    pub(super) const R_TERMS: [Subseries; 5] = [
+        packed!(R0),
+        packed!(R1),
+        packed!(R2),
+        packed!(R3),
+        packed!(R4),
+    ];
 }
 
 #[cfg(test)]
@@ -287,8 +376,8 @@ mod tables {
 mod tests {
     use super::tables::{B_TERMS, L_TERMS, R_TERMS};
     use super::{
-        earth_heliocentric_latitude, earth_heliocentric_longitude, earth_radius_vector,
-        evaluate_periodic_series, periodic_subseries_sum,
+        LANES, Subseries, earth_heliocentric_latitude, earth_heliocentric_longitude,
+        earth_radius_vector, evaluate_periodic_series, pack, periodic_subseries_sum,
     };
     use crate::test_fixtures::reference_jme;
 
@@ -359,6 +448,44 @@ mod tests {
     }
 
     #[test]
+    fn packing_transposes_rows_and_zeroes_unused_lanes() {
+        let rows = L_TERMS[0].rows.first_chunk::<{ LANES + 1 }>().unwrap();
+        let blocks = pack::<2>(rows);
+        let mut packed = blocks.iter().flat_map(|block| {
+            block
+                .amplitude
+                .into_iter()
+                .zip(block.phase)
+                .zip(block.frequency)
+                .map(|((a, b), c)| [a, b, c].map(f64::to_bits))
+        });
+        for row in rows {
+            assert_eq!(packed.next(), Some(row.map(f64::to_bits)));
+        }
+        assert!(packed.all(|row| row == [0; 3]));
+    }
+
+    #[test]
+    fn periodic_sums_match_direct_cosines_over_the_spa_calendar() {
+        for terms in L_TERMS.iter().chain(&B_TERMS).chain(&R_TERMS) {
+            let rows = terms.rows;
+            let scale: f64 = rows.iter().map(|row| row[0]).sum();
+            for step in -4_001_i32..=4_001_i32 {
+                let jme = f64::from(step) / 1000.0_f64;
+                let direct: f64 = rows
+                    .iter()
+                    .map(|&[a, b, c]| a * c.mul_add(jme, b).cos())
+                    .sum();
+                let actual = periodic_subseries_sum(terms, jme);
+                assert!(
+                    (actual - direct).abs() <= scale * 2e-10_f64,
+                    "JME {jme}: {actual} vs {direct}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn earth_heliocentric_longitude_matches_table_a5_1() {
         let l = earth_heliocentric_longitude(reference_jme());
         assert!((l - 24.018_261_691_7).abs() < 1e-6_f64);
@@ -410,8 +537,9 @@ mod tests {
     #[test]
     fn evaluate_periodic_series_scales_by_one_over_10e8() {
         // A single row with B=C=0 makes the sum equal to A.
-        let single: &[[f64; 3]] = &[[1.0e8, 0.0, 0.0]];
-        let value = evaluate_periodic_series(&[single], 0.123_456);
+        const SINGLE: &[[f64; 3]] = &[[1.0e8, 0.0, 0.0]];
+        const TERMS: [Subseries; 1] = [packed!(SINGLE)];
+        let value = evaluate_periodic_series(&TERMS, 0.123_456);
         assert!((value - 1.0).abs() < f64::EPSILON);
     }
 }

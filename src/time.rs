@@ -40,8 +40,7 @@ pub enum SpaTimeError {
     EventOutOfRange,
 }
 
-pub(crate) fn validate_spa_time(datetime: &SpaDateTime, delta_t: f64) -> Result<(), SpaTimeError> {
-    let utc = datetime.utc();
+pub(crate) fn validate_spa_time(utc: DateTime, delta_t: f64) -> Result<(), SpaTimeError> {
     let year = i32::from(utc.year());
     if !(MIN_SPA_YEAR..=MAX_SPA_YEAR).contains(&year) {
         return Err(SpaTimeError::YearOutOfRange(year));

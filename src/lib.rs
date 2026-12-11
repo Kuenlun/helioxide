@@ -19,6 +19,7 @@ pub mod julian;
 pub mod nutation;
 pub mod obliquity;
 pub mod parallax;
+mod periodic;
 pub mod sidereal;
 pub mod solar_time;
 pub mod spa;

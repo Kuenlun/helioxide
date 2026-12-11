@@ -129,34 +129,41 @@ mod tests {
         topocentric_elevation_without_refraction, topocentric_zenith_angle,
     };
     use crate::test_fixtures::{
-        REFERENCE_LATITUDE_DEGREES, REFERENCE_PRESSURE_MILLIBARS, REFERENCE_TEMPERATURE_CELSIUS,
-        reference_delta_prime_and_h_prime, reference_elevation_without_refraction,
+        AZIMUTH, REFERENCE_LATITUDE_DEGREES, REFERENCE_PRESSURE_MILLIBARS,
+        REFERENCE_TEMPERATURE_CELSIUS, TOPOCENTRIC_DECLINATION, TOPOCENTRIC_HOUR_ANGLE, ZENITH,
     };
 
     #[test]
     fn topocentric_zenith_angle_matches_table_a5_1() {
-        let e0 = reference_elevation_without_refraction();
+        let e0 = topocentric_elevation_without_refraction(
+            REFERENCE_LATITUDE_DEGREES,
+            TOPOCENTRIC_DECLINATION,
+            TOPOCENTRIC_HOUR_ANGLE,
+        );
         let delta_e = atmospheric_refraction(
             e0,
             REFERENCE_PRESSURE_MILLIBARS,
             REFERENCE_TEMPERATURE_CELSIUS,
         );
         let theta = topocentric_zenith_angle(e0, delta_e);
-        assert!((theta - 50.111_62).abs() < 1e-4_f64);
+        assert!((theta - ZENITH).abs() < 1e-4_f64);
     }
 
     #[test]
     fn astronomers_azimuth_matches_published_intermediates() {
-        let gamma = astronomers_azimuth(11.106_29, 39.742_476, -9.316_179);
+        let gamma = astronomers_azimuth(
+            TOPOCENTRIC_HOUR_ANGLE,
+            REFERENCE_LATITUDE_DEGREES,
+            TOPOCENTRIC_DECLINATION,
+        );
         assert!((gamma - 14.340_24).abs() < 1e-4_f64);
     }
 
     #[test]
     fn topocentric_azimuth_angle_matches_table_a5_1() {
-        let (delta_prime, h_prime) = reference_delta_prime_and_h_prime();
-        let gamma = astronomers_azimuth(h_prime, REFERENCE_LATITUDE_DEGREES, delta_prime);
+        let gamma = 14.340_24_f64;
         let phi = topocentric_azimuth_angle(gamma);
-        assert!((phi - 194.340_24).abs() < 1e-4_f64);
+        assert!((phi - AZIMUTH).abs() < 1e-4_f64);
     }
 
     #[test]

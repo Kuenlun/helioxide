@@ -34,17 +34,16 @@ pub fn surface_incidence_angle(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::surface_incidence_angle;
-    use crate::test_fixtures::reference_theta_and_gamma;
-
-    const REFERENCE_SURFACE_SLOPE_DEGREES: f64 = 30.0;
-    const REFERENCE_SURFACE_AZIMUTH_ROTATION_DEGREES: f64 = -10.0;
+    use crate::test_fixtures::{
+        AZIMUTH, REFERENCE_SURFACE_AZIMUTH_ROTATION_DEGREES, REFERENCE_SURFACE_SLOPE_DEGREES,
+        ZENITH,
+    };
 
     #[test]
     fn surface_incidence_angle_matches_table_a5_1() {
-        let (theta, gamma) = reference_theta_and_gamma();
         let i = surface_incidence_angle(
-            theta,
-            gamma,
+            ZENITH,
+            AZIMUTH - 180.0_f64,
             REFERENCE_SURFACE_SLOPE_DEGREES,
             REFERENCE_SURFACE_AZIMUTH_ROTATION_DEGREES,
         );
