@@ -4,6 +4,8 @@
 
 //! Surface incidence angle (`I`). Section 3.16, equation 47.
 
+use crate::horizontal::Projection;
+
 /// `I = arccos(cos θ · cos ω + sin ω · sin θ · cos(Γ − γ))` (degrees,
 /// in `[0°, 180°]`). Equation 47.
 ///
@@ -19,15 +21,13 @@ pub fn surface_incidence_angle(
 ) -> f64 {
     let (sin_theta, cos_theta) = topocentric_zenith_angle.to_radians().sin_cos();
     let (sin_omega, cos_omega) = surface_slope.to_radians().sin_cos();
-    let cos_azimuth_difference = (astronomers_azimuth - surface_azimuth_rotation)
-        .to_radians()
-        .cos();
-
-    (sin_omega * sin_theta)
-        .mul_add(cos_azimuth_difference, cos_theta * cos_omega)
-        .clamp(-1.0, 1.0)
-        .acos()
-        .to_degrees()
+    // Both angles are measured from the vertical.
+    Projection::rotate(
+        (cos_omega, sin_omega),
+        (cos_theta, sin_theta),
+        astronomers_azimuth - surface_azimuth_rotation,
+    )
+    .incidence()
 }
 
 #[cfg(test)]
@@ -60,6 +60,14 @@ mod tests {
         ] {
             let i = surface_incidence_angle(theta, gamma, 0.0, gamma_s);
             assert!((i - theta).abs() < 1e-13_f64);
+        }
+    }
+
+    #[test]
+    fn incidence_resolves_small_offsets_from_the_surface_normal() {
+        for zenith in [1e-7_f64, 180.0_f64 - 1e-7_f64] {
+            let angle = surface_incidence_angle(zenith, 0.0, 0.0, 0.0);
+            assert!((angle - zenith).abs() < 1e-12_f64);
         }
     }
 
@@ -121,8 +129,8 @@ mod tests {
         for theta in [0.015_f64, 26.477_169_330_695_055_f64] {
             let aligned = surface_incidence_angle(theta, 0.0, theta, 0.0);
             let opposite = surface_incidence_angle(theta, 0.0, 180.0 - theta, 180.0);
-            assert!(aligned.abs() < 2e-6_f64);
-            assert!((opposite - 180.0).abs() < 2e-6_f64);
+            assert!(aligned.abs() < 1e-12_f64);
+            assert!((opposite - 180.0).abs() < 1e-12_f64);
         }
         for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert!(surface_incidence_angle(invalid, 0.0, 0.0, 0.0).is_nan());
@@ -145,7 +153,7 @@ mod tests {
                 position.astronomers_azimuth_signed,
             )
             .unwrap();
-            assert!(position.surface_incidence(surface).abs() < 2e-6_f64);
+            assert!(position.surface_incidence(surface).abs() < 1e-12_f64);
         }
     }
 }

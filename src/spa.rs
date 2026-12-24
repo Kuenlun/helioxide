@@ -404,18 +404,18 @@ impl SolarPosition {
         let h_prime =
             hour_angle::topocentric_local_hour_angle(h, topocentric.parallax_in_right_ascension);
 
-        let e0 = horizontal::topocentric_elevation_without_refraction(
+        let projection = horizontal::Projection::horizontal(
             observer.latitude(),
             topocentric.declination,
             h_prime,
         );
+        let e0 = projection.elevation();
         let delta_e =
             horizontal::atmospheric_refraction(e0, observer.pressure(), observer.temperature());
         let e_corrected = horizontal::topocentric_elevation_corrected(e0, delta_e);
         let zenith = horizontal::topocentric_zenith_angle(e0, delta_e);
 
-        let gamma =
-            horizontal::astronomers_azimuth(h_prime, observer.latitude(), topocentric.declination);
+        let gamma = projection.azimuth();
         let gamma_signed = horizontal::astronomers_azimuth_signed(gamma);
         let azimuth = horizontal::topocentric_azimuth_angle(gamma);
 
