@@ -10,7 +10,7 @@
 
 use core::fmt;
 
-use crate::helper::FULL_REVOLUTION_DEGREES;
+use crate::helper::{FULL_REVOLUTION_DEGREES, wrap_positive_period};
 use crate::time::{SECONDS_PER_DAY, SpaTimeError, validate_spa_time};
 use jiff::{
     SignedDuration, Timestamp, ZonedDateTime,
@@ -20,12 +20,9 @@ use jiff::{
 use crate::SpaDateTime;
 use crate::geocentric::Ephemeris;
 use crate::julian::{
-    julian_day_and_phase, julian_ephemeris_century, julian_ephemeris_day,
-    julian_ephemeris_millennium,
+    NANOS_PER_DAY, julian_day_and_phase, julian_ephemeris_century, julian_ephemeris_day,
 };
-use crate::nutation::nutation_in_longitude_and_obliquity;
-use crate::obliquity::true_obliquity_of_ecliptic;
-use crate::sidereal::{apparent_sidereal_time, mean_sidereal_time_with_phase};
+use crate::sidereal::{mean_sidereal_time_with_phase, sidereal_rate};
 use crate::spa::Observer;
 
 /// Solar disk radius `0.26667°` plus horizon refraction `0.5667°`, negated.
@@ -56,7 +53,7 @@ pub fn approximate_sun_transit_time(
     let raw =
         (geocentric_right_ascension_at_0tt - observer_longitude - apparent_sidereal_time_at_0ut)
             / FULL_REVOLUTION_DEGREES;
-    crate::helper::wrap_positive_period(raw, 1.0)
+    wrap_positive_period(raw, 1.0)
 }
 
 /// Local hour angle `H₀` at sun centre `h'₀`, or `None` for polar day/night.
@@ -94,7 +91,7 @@ pub fn approximate_sunrise_time(
     approximate_sun_transit_time: f64,
     sunrise_sunset_local_hour_angle: f64,
 ) -> f64 {
-    crate::helper::wrap_positive_period(
+    wrap_positive_period(
         approximate_sun_transit_time - sunrise_sunset_local_hour_angle / FULL_REVOLUTION_DEGREES,
         1.0,
     )
@@ -107,7 +104,7 @@ pub fn approximate_sunset_time(
     approximate_sun_transit_time: f64,
     sunrise_sunset_local_hour_angle: f64,
 ) -> f64 {
-    crate::helper::wrap_positive_period(
+    wrap_positive_period(
         approximate_sun_transit_time + sunrise_sunset_local_hour_angle / FULL_REVOLUTION_DEGREES,
         1.0,
     )
@@ -144,7 +141,7 @@ pub fn interpolate_three_day_value(
     value_plus_one_day: f64,
     delta_t_corrected_event_time: f64,
 ) -> f64 {
-    Interpolation::new(value_minus_one_day, value_zero_day, value_plus_one_day)
+    Interpolation::new(value_minus_one_day, value_zero_day, value_plus_one_day, 1.0)
         .value(delta_t_corrected_event_time)
 }
 
@@ -157,13 +154,14 @@ struct Interpolation {
 }
 
 impl Interpolation {
-    fn new(previous: f64, center: f64, next: f64) -> Self {
+    fn new(previous: f64, center: f64, next: f64, spacing: f64) -> Self {
         let before = wrap_interpolation_difference(center - previous);
         let after = wrap_interpolation_difference(next - center);
+        let inverse = spacing.recip();
         Self {
             center,
-            slope: (before + after) * 0.5,
-            curvature: after - before,
+            slope: (before + after) * (0.5_f64 * inverse),
+            curvature: (after - before) * inverse.powi(2),
         }
     }
 
@@ -299,10 +297,6 @@ impl SolarDay {
     /// # Errors
     /// Returns [`SpaTimeError`] for unsupported UTC years, invalid delta T,
     /// unrepresentable event times or a local date with no solar transit.
-    #[expect(
-        clippy::similar_names,
-        reason = "Keep the parameter names and grouping used by the SPA equations."
-    )]
     pub fn compute_with_delta_t(
         datetime: &SpaDateTime,
         delta_t_seconds: f64,
@@ -312,31 +306,8 @@ impl SolarDay {
         let tz = datetime.datetime().time_zone();
         let utc_anchor =
             local_civil_day_anchor(datetime.datetime()).ok_or(SpaTimeError::EventOutOfRange)?;
-        let (jd_0, phase) = utc_anchor.day_and_phase(datetime.dut1());
-        let jde_0 = julian_ephemeris_day(jd_0, delta_t_seconds);
-        let jce_0 = julian_ephemeris_century(jde_0);
-        let jme_0 = julian_ephemeris_millennium(jce_0);
-        let (delta_psi_0, delta_epsilon_0) = nutation_in_longitude_and_obliquity(jce_0);
-        let epsilon_0 = true_obliquity_of_ecliptic(jme_0, delta_epsilon_0);
-        let nu = apparent_sidereal_time(
-            mean_sidereal_time_with_phase(jd_0, phase),
-            delta_psi_0,
-            epsilon_0,
-        );
-
-        // Centre the TT samples on civil midday so both adjacent events
-        // stay near the interpolation nodes, even when they cross UTC midnight.
-        let (alpha_minus, delta_minus) = right_ascension_and_declination(jde_0 - 0.5);
-        let (alpha_zero, delta_zero) = right_ascension_and_declination(jde_0 + 0.5);
-        let (alpha_plus, delta_plus) = right_ascension_and_declination(jde_0 + 1.5);
-        let model = EventModel {
-            sidereal: nu,
-            alpha: Interpolation::new(alpha_minus, alpha_zero, alpha_plus),
-            delta: Interpolation::new(delta_minus, delta_zero, delta_plus),
-            latitude_sin_cos: observer.latitude().to_radians().sin_cos(),
-            horizon_sine: SUN_ELEVATION_AT_HORIZON_DEGREES.to_radians().sin(),
-            longitude: observer.longitude(),
-        };
+        let (day, phase) = utc_anchor.day_and_phase(datetime.dut1());
+        let model = EventModel::new(day, phase, delta_t_seconds, observer);
         let transit_event = model.transit();
         let (sunrise_event, sunset_event) =
             model.horizon_events(transit_event, observer.latitude());
@@ -394,24 +365,27 @@ fn event_datetime(
     if !(-1.0_f64..=2.0_f64).contains(&fraction_of_day) {
         return Err(SpaTimeError::EventOutOfRange);
     }
+    let nanos = (fraction_of_day * NANOS_PER_DAY).round();
     match utc_anchor {
         DayStart::Gregorian(timestamp) => {
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::as_conversions,
-                reason = "The validated interval [-1, 2] days fits in i64 milliseconds."
+                reason = "The rounded interval [-1, 2] days fits in i64 nanoseconds."
             )]
-            let milliseconds = (fraction_of_day * (SECONDS_PER_DAY * 1000.0)).round() as i64;
+            let elapsed = SignedDuration::from_nanos(nanos as i64);
             timestamp
-                .checked_add(SignedDuration::from_millis(milliseconds))
+                .checked_add(elapsed)
                 .ok()
                 .map(|instant| instant.to_zoned_datetime(timezone.clone()))
         }
-        DayStart::Historical { jd, .. } => crate::julian::calendar_datetime(
-            jd + fraction_of_day,
-            crate::julian::CalendarPrecision::Milliseconds,
-        )
-        .and_then(|utc| crate::julian::project_calendar_datetime(utc, timezone)),
+        DayStart::Historical { jd, phase } => {
+            // Keep the UTC clock separate from the large day number across a date carry.
+            let day = (jd - phase).round();
+            let clock = ((phase + 0.5_f64) * NANOS_PER_DAY).round();
+            crate::julian::calendar_datetime(day, clock + nanos)
+                .and_then(|utc| crate::julian::project_calendar_datetime(utc, timezone))
+        }
     }
     .ok_or(SpaTimeError::EventOutOfRange)
 }
@@ -439,14 +413,15 @@ impl fmt::Display for SolarDay {
     }
 }
 
-/// A one-day bracket shrinks below 0.021 ms after 32 bisections.
-const EVENT_REFINEMENT_STEPS: usize = 32;
+/// A one-day bracket shrinks below 80 ns after 40 bisections.
+const EVENT_REFINEMENT_STEPS: usize = 40;
 /// Ordinary crossings converge quickly; bisection remains the bounded fallback.
 const NEWTON_REFINEMENT_STEPS: usize = 6;
-/// Keep solver steps well below the millisecond timestamp rounding.
-const EVENT_TIME_TOLERANCE_DAYS: f64 = 0.000_125 / SECONDS_PER_DAY;
-/// Four A13 corrections reduce the transit residual below millisecond output precision.
+const EVENT_TIME_TOLERANCE_DAYS: f64 = 0.000_000_125 / SECONDS_PER_DAY;
+/// Four A13 corrections resolve the transit to within the interpolation error.
 const TRANSIT_REFINEMENT_STEPS: usize = 4;
+/// Bound the difference from mean noon, including up to one day of TT offset.
+const NOON_MARGIN_DAYS: f64 = 8.0 / FULL_REVOLUTION_DEGREES;
 const SEARCH_RADIUS: f64 = 0.75;
 const GOLDEN_SECTION_RATIO: f64 = 0.618_033_988_749_894_9;
 
@@ -459,24 +434,63 @@ struct RefinedEvent {
 
 struct EventModel {
     sidereal: f64,
-    alpha: Interpolation,
+    rotation: f64,
+    center: f64,
+    mean_alpha: Interpolation,
     delta: Interpolation,
     latitude_sin_cos: (f64, f64),
     horizon_sine: f64,
+    arc: f64,
     longitude: f64,
 }
 
 impl EventModel {
+    fn new(day: f64, phase: f64, delta_t: f64, observer: Observer) -> Self {
+        let start = julian_ephemeris_day(day, delta_t);
+        let sidereal = mean_sidereal_time_with_phase(day, phase);
+        let longitude = observer.longitude();
+        // Near midnight, the true transit can belong to a different rotation
+        // than mean noon. Anchor it at the start of the civil day.
+        let mean_noon = wrap_positive_period(-phase - longitude / FULL_REVOLUTION_DEGREES, 1.0);
+        let margin = NOON_MARGIN_DAYS;
+        let center = if (margin..=1.0_f64 - margin).contains(&mean_noon) {
+            mean_noon
+        } else {
+            approximate_sun_transit_time(event_coordinates(start).0, longitude, sidereal)
+        };
+        let (alpha, delta) = event_coordinates(start + center);
+        let latitude_sin_cos = observer.latitude().to_radians().sin_cos();
+        let horizon_sine = SUN_ELEVATION_AT_HORIZON_DEGREES.to_radians().sin();
+        let cosine =
+            horizon_angle_cosine(latitude_sin_cos, delta.to_radians().sin_cos(), horizon_sine);
+        let arc = cosine.clamp(-1.0, 1.0).acos() / std::f64::consts::TAU;
+        // Sample near each crossing and keep the nodes separate on short polar days.
+        let spacing = if arc > margin { arc } else { 0.5_f64 };
+        let (previous_alpha, previous_delta) = event_coordinates(start + (center - spacing));
+        let (next_alpha, next_delta) = event_coordinates(start + (center + spacing));
+        Self {
+            sidereal,
+            rotation: sidereal_rate(day),
+            center,
+            mean_alpha: Interpolation::new(previous_alpha, alpha, next_alpha, spacing),
+            delta: Interpolation::new(previous_delta, delta, next_delta, spacing),
+            latitude_sin_cos,
+            horizon_sine,
+            arc,
+            longitude,
+        }
+    }
+
     fn hour_angle(&self, fraction: f64) -> f64 {
-        sidereal_time_at_event(self.sidereal, fraction) + self.longitude
-            - self.alpha.value(fraction - 0.5)
+        self.rotation.mul_add(fraction, self.sidereal) + self.longitude
+            - self.mean_alpha.value(fraction - self.center)
     }
 
     fn coordinates_at(&self, fraction: f64) -> RefinedEvent {
         RefinedEvent {
             fraction_of_day: fraction,
             local_hour_angle: signed_hour_angle(self.hour_angle(fraction)),
-            interpolated_declination: self.delta.value(fraction - 0.5),
+            interpolated_declination: self.delta.value(fraction - self.center),
         }
     }
 
@@ -491,13 +505,12 @@ impl EventModel {
     // The derivative of sin(altitude) has the same sign as the altitude rate.
     #[inline]
     fn altitude_sine_and_rate_at(&self, fraction: f64) -> (f64, f64) {
-        let offset = fraction - 0.5_f64;
+        let offset = fraction - self.center;
         let (sin_phi, cos_phi) = self.latitude_sin_cos;
         let (sin_delta, cos_delta) = self.delta.value(offset).to_radians().sin_cos();
         let (sin_hour, cos_hour) = self.hour_angle(fraction).to_radians().sin_cos();
         let declination_rate = self.delta.rate(offset).to_radians();
-        let hour_rate =
-            (EARTH_SIDEREAL_DAILY_ROTATION_DEGREES - self.alpha.rate(offset)).to_radians();
+        let hour_rate = (self.rotation - self.mean_alpha.rate(offset)).to_radians();
         let altitude_sine = (cos_phi * cos_delta).mul_add(cos_hour, sin_phi * sin_delta);
         let rate = (cos_phi * cos_delta * sin_hour).mul_add(
             -hour_rate,
@@ -507,9 +520,7 @@ impl EventModel {
     }
 
     fn transit(&self) -> RefinedEvent {
-        let right_ascension = self.alpha.value(-0.5);
-        let mut fraction =
-            approximate_sun_transit_time(right_ascension, self.longitude, self.sidereal);
+        let mut fraction = self.center;
         for _ in 0..TRANSIT_REFINEMENT_STEPS {
             fraction = sun_transit_time(fraction, signed_hour_angle(self.hour_angle(fraction)));
         }
@@ -526,7 +537,7 @@ impl EventModel {
         // quadratic at transit. A polar day or night needs no extrema search.
         let drift = self.delta.curvature.abs().mul_add(
             0.5_f64 * SEARCH_RADIUS * SEARCH_RADIUS,
-            self.delta.rate(transit - 0.5).abs() * SEARCH_RADIUS,
+            self.delta.rate(transit - self.center).abs() * SEARCH_RADIUS,
         );
         let highest = 90.0_f64 - (latitude - noon.interpolated_declination).abs() + drift;
         let lowest = (latitude + noon.interpolated_declination).abs() - 90.0_f64 - drift;
@@ -543,12 +554,7 @@ impl EventModel {
         {
             // A4 to A6 give a close initial estimate. Keep the date offset
             // when either crossing falls outside this civil day.
-            let cos_arc = horizon_angle_cosine(
-                self.latitude_sin_cos,
-                noon.interpolated_declination.to_radians().sin_cos(),
-                horizon,
-            );
-            let offset = cos_arc.clamp(-1.0, 1.0).acos() / std::f64::consts::TAU;
+            let offset = self.arc;
             return (
                 Some(self.refine_crossing(lower, transit, transit - offset, true)),
                 Some(self.refine_crossing(transit, upper, transit + offset, false)),
@@ -690,10 +696,13 @@ fn local_civil_day_anchor(datetime: &ZonedDateTime) -> Option<DayStart> {
     Some(DayStart::Historical { jd, phase })
 }
 
-/// `(α, δ)` (degrees) at the given Julian Ephemeris Day.
-fn right_ascension_and_declination(julian_ephemeris_day: f64) -> (f64, f64) {
-    let sun = Ephemeris::at(julian_ephemeris_century(julian_ephemeris_day));
-    (sun.right_ascension, sun.declination)
+// Interpolate α - Δψ cos ε against mean sidereal time. Each sample
+// supplies its own equation of the equinoxes, including across midnight.
+fn event_coordinates(day: f64) -> (f64, f64) {
+    let sun = Ephemeris::at(julian_ephemeris_century(day));
+    let mean_alpha = (-sun.nutation_longitude)
+        .mul_add(sun.true_obliquity.to_radians().cos(), sun.right_ascension);
+    (mean_alpha, sun.declination)
 }
 
 #[cfg(test)]
@@ -703,9 +712,8 @@ mod tests {
         DayStart, EARTH_SIDEREAL_DAILY_ROTATION_DEGREES, SUN_ELEVATION_AT_HORIZON_DEGREES,
         SolarDay, approximate_sun_transit_time, approximate_sunrise_time, approximate_sunset_time,
         delta_t_corrected_event_time, event_local_hour_angle, interpolate_three_day_value,
-        right_ascension_and_declination, sidereal_time_at_event, sun_altitude_at_event,
-        sun_transit_time, sunrise_or_sunset_time, sunrise_sunset_local_hour_angle,
-        wrap_interpolation_difference,
+        sidereal_time_at_event, sun_altitude_at_event, sun_transit_time, sunrise_or_sunset_time,
+        sunrise_sunset_local_hour_angle, wrap_interpolation_difference,
     };
     use crate::spa::Observer;
     use crate::test_fixtures::{
@@ -718,6 +726,11 @@ mod tests {
         civil::date,
         tz::{Offset, TimeZone},
     };
+
+    fn right_ascension_and_declination(day: f64) -> (f64, f64) {
+        let sun = super::Ephemeris::at(julian::julian_ephemeris_century(day));
+        (sun.right_ascension, sun.declination)
+    }
 
     fn reference_solar_day() -> SolarDay {
         SolarDay::compute_with_delta_t(
@@ -896,6 +909,48 @@ mod tests {
         let day = SolarDay::compute_with_delta_t(&dt, REFERENCE_DELTA_T_SECONDS, observer).unwrap();
         assert!(day.sunrise.unwrap() < day.transit);
         assert!(day.transit < day.sunset.unwrap());
+    }
+
+    #[test]
+    fn transit_just_before_midnight_stays_on_the_selected_date() {
+        // Direct evaluation at 55 decimal digits brackets these zeros of H
+        // to within 1 µs. Rounding to milliseconds changes the date of the first one.
+        for (year, date, longitude, micros) in [
+            (2026, 1, 179.479_217_453_923_38_f64, 250),
+            (2026, 1, 179.479_224_744_797_5_f64, 2_000),
+            (5999, 5, -179.519_861_266_103_36_f64, 650),
+        ] {
+            let time = SpaDateTime::new(utc(year, 6, date, 12, 0, 0));
+            let site = Observer::try_at_sea_level_isa(0.0, longitude).unwrap();
+            let day = SolarDay::compute_with_delta_t(&time, 67.0, site).unwrap();
+            let end = utc(year, 6, date + 1, 0, 0, 0);
+            let elapsed = end.duration_since(&day.transit);
+            assert!(
+                (elapsed - SignedDuration::from_micros(micros)).abs()
+                    < SignedDuration::from_micros(2)
+            );
+        }
+    }
+
+    #[test]
+    fn transit_rotation_includes_the_ephemeris_time_offset() {
+        // Mean noon is 20.2 minutes after midnight. With TT one day behind
+        // UT1 the Sun has already passed the meridian at the start of the day.
+        let time = SpaDateTime::new(utc(2026, 11, 3, 12, 0, 0));
+        let site = Observer::try_at_sea_level_isa(0.0, 174.95).unwrap();
+        let day = SolarDay::compute_with_delta_t(&time, -86_400.0, site).unwrap();
+        let expected = utc(2026, 11, 3, 23, 59, 48) + SignedDuration::from_micros(474_090);
+        assert!(day.transit.duration_since(&expected).abs() < SignedDuration::from_micros(2));
+    }
+
+    #[test]
+    fn transit_two_milliseconds_after_midnight_belongs_to_the_next_date() {
+        let time = SpaDateTime::new(utc(2026, 6, 21, 12, 0, 0));
+        let site = Observer::try_at_sea_level_isa(0.0, -179.518_426_702_948_4).unwrap();
+        assert_eq!(
+            SolarDay::compute_with_delta_t(&time, 67.0, site),
+            Err(crate::SpaTimeError::EventOutOfRange)
+        );
     }
 
     #[test]
@@ -1329,10 +1384,13 @@ mod tests {
         let drift = EARTH_SIDEREAL_DAILY_ROTATION_DEGREES - super::FULL_REVOLUTION_DEGREES;
         let model = super::EventModel {
             sidereal: -0.5_f64 * EARTH_SIDEREAL_DAILY_ROTATION_DEGREES,
-            alpha: super::Interpolation::new(-drift, 0.0, drift),
-            delta: super::Interpolation::new(0.0, 0.0, 0.0),
+            rotation: EARTH_SIDEREAL_DAILY_ROTATION_DEGREES,
+            center: 0.5,
+            mean_alpha: super::Interpolation::new(-drift, 0.0, drift, 1.0),
+            delta: super::Interpolation::new(0.0, 0.0, 0.0, 1.0),
             latitude_sin_cos: (0.0_f64, 1.0_f64),
             horizon_sine: 0.0,
+            arc: 0.25,
             longitude: 0.0,
         };
         for start in [0.0_f64, 0.5_f64] {
@@ -1430,6 +1488,11 @@ mod tests {
         use crate::SpaTimeError;
 
         let last_julian = super::local_civil_day_anchor(&utc(1582, 10, 4, 0, 0, 0)).unwrap();
+        let last_tick = 1.0_f64 - 1.0_f64 / super::NANOS_PER_DAY;
+        assert_eq!(
+            event_datetime(last_julian, &TimeZone::UTC, last_tick).unwrap(),
+            utc(1582, 10, 4, 23, 59, 59) + SignedDuration::from_nanos(999_999_999)
+        );
         assert_eq!(
             event_datetime(last_julian, &TimeZone::UTC, 1.0).unwrap(),
             utc(1582, 10, 15, 0, 0, 0)
