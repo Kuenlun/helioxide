@@ -1,0 +1,49 @@
+-- SPDX-License-Identifier: MIT OR Apache-2.0
+-- Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+mod Encoding
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+use Rattle.helioxide.crate.needs as needs
+from Rattle.helioxide.crate.proofs.Encoding use finite_encoding
+
+pub types-impl-Finite-checked-returns-clause-encoding {𝓁} :
+    needs.types-impl-Finite-checked-returns-clause-encoding-goal {𝓁}
+types-impl-Finite-checked-returns-clause-encoding known =
+    grind_qf (finite_encoding known.args.value known.ranges.value.0)
+
+pub types-impl-Finite-get-returns-clause-encoding {𝓁} :
+    needs.types-impl-Finite-get-returns-clause-encoding-goal {𝓁}
+types-impl-Finite-get-returns-clause-encoding known =
+    grind_qf (finite_encoding known.fields_of-self.value known.ranges-fields_of-self.self-value.0)
+
+pub time-impl-SpaDateTime-a-datetime-returns {𝓁} : needs.time-impl-SpaDateTime-a-datetime-returns-goal {𝓁}
+time-impl-SpaDateTime-a-datetime-returns known t =
+    grind_qf ((known.unix_seconds.ensures.exact known.in_ok-seconds.field-0).0, known.project.ensures.value t)
+
+pub time-impl-ZonedDateTime-midnight-returns {𝓁} : needs.time-impl-ZonedDateTime-midnight-returns-goal {𝓁}
+time-impl-ZonedDateTime-midnight-returns known =
+    grind_qf ((known.seconds_in_day.ensures.exact _).0 known.in_ok-seconds_in_day.is)
+
+pub position-impl-SolarPosition-compute_with_delta_t-returns {𝓁} :
+    needs.position-impl-SolarPosition-compute_with_delta_t-returns-goal {𝓁}
+position-impl-SolarPosition-compute_with_delta_t-returns known =
+    grind_qf (
+        (known.in_domain.ensures.value _).0 known.in_ok-in_domain.is,
+        known.direction.ensures.value _ known.in_ok-direction.is,
+        known.latitude.ensures.value _ known.in_ok-latitude.is,
+        known.direction-2.ensures.value _ known.in_ok-direction-2.is,
+        known.latitude-2.ensures.value _ known.in_ok-latitude-2.is,
+        known.direction-3.ensures.value _ known.in_ok-direction-3.is,
+        known.direction-4.ensures.value _ known.in_ok-direction-4.is,
+        known.latitude-3.ensures.value _ known.in_ok-latitude-3.is,
+        known.direction-5.ensures.value _ known.in_ok-direction-5.is,
+        known.rotation.ensures.value _ known.in_ok-rotation.is,
+        known.latitude-4.ensures.value _ known.in_ok-latitude-4.is,
+        known.latitude-5.ensures.value _ known.in_ok-latitude-5.is,
+        known.direction-6.ensures.value _ known.in_ok-direction-6.is,
+        known.rotation-2.ensures.value _ known.in_ok-rotation-2.is,
+        known.direction-7.ensures.value _ known.in_ok-direction-7.is
+    )

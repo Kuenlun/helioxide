@@ -1,0 +1,4 @@
+-- SPDX-License-Identifier: MIT OR Apache-2.0
+-- Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

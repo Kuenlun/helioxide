@@ -1,6 +1,6 @@
 # Helioxide in Rattle
 
-These [Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle) libraries convert Julian and Gregorian calendar labels, UTC timestamps and IANA time zone data.
+This is a native [Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle) implementation of the [Solar Position Algorithm](https://midcdmz.nlr.gov/spa/). The library and example use Rattle's native dialect and standard library. The executable is self-contained. AnTT files specify and prove contracts. Bash and Python drive the build and the numerical checks.
 
 ## Build and run
 
@@ -8,16 +8,32 @@ Use x86-64-v3 Linux, a systemd user session with cgroup v2, Bash, GCC, Python 3,
 
 ```sh
 ./rattle/helioxide check
+./rattle/helioxide run
+./rattle/helioxide install
 ```
 
-This prepares the compiler, proves the libraries and runs the test suites. The first verification of the standard library takes most of the time. Later builds reuse Bazel's validated outputs. The driver serializes local builds, limits CPU use to three cores and disables swap for the build. Its memory limit is the smaller of 7,680 MiB and the available memory above a 4,096 MiB reserve. The driver also stops its own process group if available memory drops below the reserve during a build. Close memory-intensive applications before retrying.
+The first command prepares the compiler, proves the program and runs the test suites. The first verification of the standard library takes most of the time. Later builds reuse Bazel's validated outputs. The driver serializes local builds, limits CPU use to three cores and disables swap for the build. Its memory limit is the smaller of 7,680 MiB and the available memory above a 4,096 MiB reserve. The driver also stops its own process group if available memory drops below the reserve during a build. Close memory-intensive applications before retrying.
 
-Use `setup` to install only the toolchain. Set `HELIOXIDE_PREFIX` to change the installation prefix.
+`run` prints the current position, incidence and civil-day events for Alicante in Europe/Madrid. `install` writes `helioxide-rattle` to `~/.local/bin`. Use `setup` to install only the toolchain or `build` to produce `rattle/bazel-bin/cli/sun`. Set `HELIOXIDE_PREFIX` to change the installation prefix.
 
 The [installer](prepare) pins the upstream sources, Bazelisk and a [community compiler build](https://github.com/CS21B043/rattle-bench/releases/tag/rattle-3237c1496). Its SHA-256 matches [independent bootstraps](https://github.com/anthropics/rattle/issues/13#issuecomment-7861910747). Only proof scheduling changes in the distribution. Bazel builds the standard library proofs locally with `checked=off`, which disables the upstream precomputed proof cache.
 
-## Time conversion
+## Library
+
+The [Alicante example](cli/src/main.rt) uses the public `//:helioxide` target. The [reference test](src/tests.rt) uses the date and site from SPA appendix A.5. Angles, units and conventions follow the [Rust interface](../README.md#coordinates-and-time).
+
+- Construct a UTC `DateTime` for a year from -2000 through 6000. `SpaDateTime::new` uses UTC and zero DUT1. `try_new` also takes a fixed eastward offset in seconds or ordinary Unix-time TZif bytes, and DUT1 in seconds. Use `from_unix` for an instant with nanoseconds.
+- Create an `Observer` and a `Surface` with their checked constructors. Use `SolarPosition::compute`, `surface_incidence` and `SolarDay::compute`. Both `compute_with_delta_t` methods accept an explicit ΔT in seconds. Read numerical outputs with `Finite::get`.
+- Check each `Result`. A civil date without a transit gives `EventOutOfRange`. At high latitudes either horizon crossing can be absent. A crossing and its hour angle are present together. A valid crossing can lie on the adjacent date. Event timestamps retain nanoseconds to preserve the date at midnight. Their physical accuracy depends on the solar model and the inputs.
 
 The calendar includes Julian leap days and skips October 5 through 14, 1582. The decimal year for the ΔT approximation uses the actual length of that calendar year, including the 355 days of 1582. The time zone reader supports historical transitions and recurring POSIX rules. It rejects leap-second timelines and unspecified offsets.
 
-The [calendar proofs](calendar/proofs/Lib.antt) establish the correspondence of civil dates with consecutive day numbers and of timestamps with integer seconds and nanoseconds. They cover the calendar reform, the Unix epoch, leap years, negative seconds and the exact binary64 operations used for the Julian day and its UT1 phase.
+## What verification covers
+
+The computation libraries are total. Their contracts cover termination and freedom from panics. The program uses fallible system calls and reports errors. The driver compares each executable byte for byte with its verified verdict and rejects foreign axioms.
+
+- The [calendar proofs](calendar/proofs/Lib.antt) establish the correspondence of civil dates with consecutive day numbers and of timestamps with integer seconds and nanoseconds. They cover the calendar reform, the Unix epoch, leap years, negative seconds and the exact binary64 operations used for the Julian day and its UT1 phase.
+- [Input and result contracts](src/types.rt) check the observer and surface domains. The [binary64 proof](proofs/Encoding.antt) detects an all-ones exponent, covering infinities and all NaN payloads. Each accepted result retains its exact bits, including signed zero and subnormals. [Coordinate contracts](specs/Lib.antt) constrain directions, latitudes, incidence and the sign of the Earth-Sun distance.
+- The [time contracts](src/time.rt) relate local seconds to UTC and the offset. The [event contracts](src/solar_time.rt) require the transit's date to match the selected local day and pair each crossing with its hour angle. They check the solver's acceptance limits and specify the conversion from fractional days to integer nanoseconds.
+
+The contracts apply under Rattle's [trust assumptions](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md), including its model of x86-64 and Linux. The compiler front end, proof checker, input data, physical accuracy of the solar model and availability of system resources remain separate assumptions. The low-level formula helpers accept raw floating-point arguments. Use the checked interface for validated results.

@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+//! The Helioxide example for Alicante, using the system clock and IANA time zone data.
+
+#![never_panics]
+
+use helioxide::{Finite, Observer, SolarDay, SolarPosition, SpaDateTime, Surface, TimeZone, ZonedDateTime};
+use std::io::{self, Write};
+use std::time::UNIX_EPOCH;
+
+const MADRID: &str = "/usr/share/zoneinfo/Europe/Madrid";
+
+#[unconfined]
+fn main() {
+    if let Err(message) = run() {
+        let _ = writeln!(io::stderr(), "helioxide: {message}");
+        std::process::exit(1);
+    }
+}
+
+#[unconfined]
+fn run() -> Result<(), &'static str> {
+    let tzif = std::fs::read(MADRID).ok().ok_or("cannot read the Europe/Madrid time zone")?;
+    let elapsed = UNIX_EPOCH.try_elapsed().ok().ok_or("cannot read the system clock")?;
+    let seconds = i64::try_from(elapsed.as_secs()).ok().ok_or("clock out of range")?;
+    let zone = TimeZone::Tzif(&tzif);
+    let time = SpaDateTime::from_unix(seconds, elapsed.subsec_nanos(), zone)
+        .ok().ok_or("unsupported date or invalid time zone")?;
+    let observer = Observer::try_new(38.34602, -0.49068, 3.0, 1015.0, 18.0).ok().ok_or("invalid site")?;
+    let surface = Surface::try_new(observer.latitude(), 0.0).ok().ok_or("invalid surface")?;
+    let now = time.datetime().ok().ok_or("cannot project local time")?;
+    let delta_t = time.delta_t_seconds().ok().ok_or("cannot determine delta T")?.get();
+    let position = SolarPosition::compute_with_delta_t(time, delta_t, observer).ok().ok_or("invalid position")?;
+    let incidence = position.surface_incidence(surface).ok().ok_or("invalid incidence")?;
+    let day = SolarDay::compute_with_delta_t(time, delta_t, observer).ok().ok_or("invalid solar day")?;
+    report(now, &position, incidence, day).ok().ok_or("cannot write to standard output")
+}
+
+#[unconfined]
+fn show_time(label: &str, instant: Option<ZonedDateTime>) -> io::Result<()> {
+    let Some(value) = instant else {
+        return writeln!(io::stdout(), "{label}: none (no horizon crossing)");
+    };
+    let t = value.local;
+    let date = t.date;
+    let sign = if value.offset < 0 { "-" } else { "+" };
+    let magnitude = value.offset.unsigned_abs();
+    writeln!(
+        io::stdout(),
+        "{label}: {:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}{sign}{:02}:{:02}[Europe/Madrid]",
+        date.year, date.month, date.day, t.hour, t.minute, t.second, t.nanosecond,
+        magnitude / 3600, magnitude / 60 % 60,
+    )
+}
+
+#[unconfined]
+fn show_angle(label: &str, angle: Option<Finite>) -> io::Result<()> {
+    match angle {
+        Some(value) => writeln!(io::stdout(), "{label}: {}°", value.get()),
+        None => writeln!(io::stdout(), "{label}: none (no horizon crossing)"),
+    }
+}
+
+#[unconfined]
+fn report(now: ZonedDateTime, position: &SolarPosition, incidence: Finite, day: SolarDay) -> io::Result<()> {
+    show_time("Now", Some(now))?;
+    let mut out = io::stdout();
+    writeln!(out, "Julian Day: {}", position.julian_day.get())?;
+    writeln!(out, "Julian Ephemeris Day: {}", position.julian_ephemeris_day.get())?;
+    writeln!(out, "Julian Century: {}", position.julian_century.get())?;
+    writeln!(out, "Julian Ephemeris Century: {}", position.julian_ephemeris_century.get())?;
+    writeln!(out, "Julian Ephemeris Millennium: {}", position.julian_ephemeris_millennium.get())?;
+    writeln!(out, "Earth heliocentric longitude L: {}°", position.earth_heliocentric_longitude.get())?;
+    writeln!(out, "Earth heliocentric latitude B: {}°", position.earth_heliocentric_latitude.get())?;
+    writeln!(out, "Earth radius vector R: {} AU", position.earth_radius_vector.get())?;
+    writeln!(out, "Sun geocentric longitude Θ: {}°", position.geocentric_longitude.get())?;
+    writeln!(out, "Sun geocentric latitude β: {}°", position.geocentric_latitude.get())?;
+    writeln!(out, "Mean elongation (moon-sun) X₀: {}°", position.mean_elongation_moon_sun.get())?;
+    writeln!(out, "Mean anomaly (sun) X₁: {}°", position.mean_anomaly_sun.get())?;
+    writeln!(out, "Mean anomaly (moon) X₂: {}°", position.mean_anomaly_moon.get())?;
+    writeln!(out, "Argument latitude (moon) X₃: {}°", position.argument_latitude_moon.get())?;
+    writeln!(out, "Ascending longitude (moon) X₄: {}°", position.ascending_longitude_moon.get())?;
+    writeln!(out, "Nutation in longitude Δψ: {}°", position.nutation_in_longitude.get())?;
+    writeln!(out, "Nutation in obliquity Δε: {}°", position.nutation_in_obliquity.get())?;
+    writeln!(out, "Ecliptic mean obliquity ε₀: {}\"", position.mean_obliquity_arcseconds.get())?;
+    writeln!(out, "True obliquity of the ecliptic ε: {}°", position.true_obliquity.get())?;
+    writeln!(out, "Aberration correction Δτ: {}°", position.aberration_correction.get())?;
+    writeln!(out, "Apparent sun longitude λ: {}°", position.apparent_sun_longitude.get())?;
+    writeln!(out, "Mean sidereal time at Greenwich ν₀: {}°", position.mean_sidereal_time.get())?;
+    writeln!(out, "Apparent sidereal time at Greenwich ν: {}°", position.apparent_sidereal_time.get())?;
+    writeln!(out, "Sun geocentric right ascension α: {}°", position.geocentric_right_ascension.get())?;
+    writeln!(out, "Sun geocentric declination δ: {}°", position.geocentric_declination.get())?;
+    writeln!(out, "Observer local hour angle H: {}°", position.observer_local_hour_angle.get())?;
+    writeln!(out, "Sun equatorial horizontal parallax ξ: {}°", position.equatorial_horizontal_parallax.get())?;
+    writeln!(out, "Sun right ascension parallax Δα: {}°", position.parallax_in_right_ascension.get())?;
+    writeln!(out, "Topocentric sun right ascension α': {}°", position.topocentric_right_ascension.get())?;
+    writeln!(out, "Topocentric sun declination δ': {}°", position.topocentric_declination.get())?;
+    writeln!(out, "Topocentric local hour angle H': {}°", position.topocentric_local_hour_angle.get())?;
+    writeln!(out, "Topocentric elevation without refraction e₀: {}°", position.topocentric_elevation_unrefracted.get())?;
+    writeln!(out, "Atmospheric refraction Δe: {}°", position.atmospheric_refraction.get())?;
+    writeln!(out, "Topocentric elevation (corrected) e: {}°", position.topocentric_elevation_corrected.get())?;
+    writeln!(out, "Topocentric zenith angle θ: {}°", position.topocentric_zenith.get())?;
+    writeln!(out, "Topocentric astronomers' azimuth Γ: {}°", position.astronomers_azimuth.get())?;
+    writeln!(out, "Topocentric azimuth (westward from south, signed) Γ′: {}°", position.astronomers_azimuth_signed.get())?;
+    writeln!(out, "Topocentric azimuth Φ: {}°", position.topocentric_azimuth.get())?;
+    writeln!(out, "Equation of time E: {} min", position.equation_of_time.get())?;
+    writeln!(out, "Surface incidence angle I: {}°", incidence.get())?;
+    show_time("Sunrise", day.sunrise)?;
+    show_time("Sun transit", Some(day.transit))?;
+    show_time("Sunset", day.sunset)?;
+    show_angle("Sunrise hour angle", day.sunrise_hour_angle)?;
+    show_angle("Sunset hour angle", day.sunset_hour_angle)?;
+    writeln!(out, "Sun transit altitude: {}°", day.sun_transit_altitude.get())?;
+    out.flush()
+}

@@ -6,8 +6,8 @@ set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
 mode=${1:-check}
 case "$mode" in
-    setup|check) ;;
-    *) echo "Usage: $0 [setup|check]" >&2; exit 2 ;;
+    setup|check|build|run|install) ;;
+    *) echo "Usage: $0 [setup|check|build|run|install]" >&2; exit 2 ;;
 esac
 if [[ $(uname -sm) != 'Linux x86_64' ]] || ! grep -qw avx2 /proc/cpuinfo; then
     echo "This Rattle target requires x86-64 Linux with AVX2." >&2
@@ -39,4 +39,26 @@ bazel() {
         --jobs=1 --lockfile_mode=error --override_module="rattle=$dist/rattle"
 }
 
-bazel test --nocache_test_results --nobuild_tests_only //...
+verified() {
+    cmp "bazel-bin/$1" "bazel-bin/$1.verdict"
+    if [[ -s bazel-bin/$1.verdict.axioms ]]; then
+        echo "Unexpected axioms in $1" >&2
+        exit 1
+    fi
+}
+
+case "$mode" in
+    check)
+        bazel test --nocache_test_results --nobuild_tests_only //...
+        verified cli/sun
+        "${scope[@]}" bazel-bin/cli/sun > /dev/null
+        ;;
+    build|run|install)
+        bazel build //cli:sun
+        verified cli/sun
+        case "$mode" in
+            run) "${scope[@]}" bazel-bin/cli/sun ;;
+            install) install -m 755 bazel-bin/cli/sun "$prefix/bin/helioxide-rattle" ;;
+        esac
+        ;;
+esac

@@ -1,0 +1,39 @@
+-- SPDX-License-Identifier: MIT OR Apache-2.0
+-- Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+-- IEEE binary64 encodes both infinities and NaNs with an all-ones exponent.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌
+from Rattle.helioxide.specs use exponent, exponent_mask, to_bits
+from Rattle.core.specs.Numbers.F64.Plain use is_finite
+from RattleIeee.Bits use hid, of_fields, top
+from RattleIeee.Float use Float, binary64, low, prec
+from RattleIeee.Round use odd
+from RattleSep.Proofs.Ieee.Bits use of_bits-to_bits
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleTriples.Tests use T
+from native.Bits use bit_and-sub-one
+from native.Bool use eqb
+from std.Bool use Bool, not, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+finite_significand : (sign : Bool) (digits shift : ℕ)
+    → is_finite (odd (prec binary64) sign digits shift (low binary64)) ≡ true
+finite_significand _ zero _ = refl
+finite_significand _ (suc _) _ = refl
+
+finite_field : (s : Bool) (e m : ℕ)
+    → is_finite (of_fields binary64 s e m) ≡ not (eqb e exponent_mask)
+finite_field s zero m = finite_significand s m 0
+finite_field s (suc x) m = grind_qf (finite_significand s (hid binary64 + m) x)
+
+pub finite_encoding : (x : Float) → T (fits binary64 x)
+    → is_finite x ≡ not (eqb (exponent x) exponent_mask)
+finite_encoding x fits_x =
+    let bits = to_bits x in
+    let shifted = bits / hid binary64 in
+    let field : bits % top binary64 / hid binary64 ≡ shifted % suc exponent_mask = omega in
+    let masked = bit_and-sub-one shifted (suc exponent_mask) omega refl in
+    ap is_finite (sym (of_bits-to_bits binary64 x fits_x))
+      ∙ finite_field _ _ _
+      ∙ ap (λ e. not (eqb e exponent_mask)) (field ∙ sym masked)

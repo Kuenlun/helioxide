@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+//! Solar position and civil-day events following NREL/TP-560-34302.
+
+#![total]
+
+pub mod ephemeris;
+pub mod horizontal;
+mod position;
+pub mod solar_time;
+pub mod time;
+mod types;
+
+#[cfg(test)]
+mod tests;
+
+pub use calendar::{Date, DateTime, delta_t};
+pub use position::SolarPosition;
+pub use solar_time::SolarDay;
+pub use time::{SpaDateTime, TimeZone, ZonedDateTime};
+pub use types::{Finite, Observer, ObserverError, SpaTimeError, Surface, SurfaceError};
