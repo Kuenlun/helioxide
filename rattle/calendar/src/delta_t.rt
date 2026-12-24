@@ -7,14 +7,18 @@
 use super::{Date, DateTime};
 use core::ops::{Add, Div, Mul, Sub};
 
-pub fn seconds(utc: DateTime) -> Option<f64> {
+pub fn seconds(utc: DateTime) -> Option<f64>
+    ensures { (result ≡ None) ↔ ¬ specs.Stamp utc }
+{
     match observed(utc) {
         Some(value) => Some(value),
         None => Some(approximate(decimal_year(utc)?)),
     }
 }
 
-pub fn observed(utc: DateTime) -> Option<f64> {
+pub fn observed(utc: DateTime) -> Option<f64>
+    ensures { (t : _) → result ≡ Some t → specs.Stamp utc }
+{
     let fraction = utc.fraction()?;
     let number = utc.date.day_number()?;
     let daily_start = DAILY_START.day_number()?;
@@ -30,7 +34,10 @@ pub fn observed(utc: DateTime) -> Option<f64> {
     }
 }
 
-fn interpolate(samples: &[f64], offset: usize, fraction: f64) -> Option<f64> {
+fn interpolate(samples: &[f64], offset: usize, fraction: f64) -> Option<f64>
+    ensures missing { (result ≡ None) ↔ ¬ specs.Covered samples.now offset fraction }
+    ensures ieee { (v : _) → result ≡ Some v → specs.Interpolated samples.now offset fraction v }
+{
     let start = *samples.get(offset)?;
     if fraction == 0.0 {
         return Some(start);
@@ -39,12 +46,22 @@ fn interpolate(samples: &[f64], offset: usize, fraction: f64) -> Option<f64> {
     Some(end.sub(start).mul_add(fraction, start))
 }
 
-pub fn decimal_year(utc: DateTime) -> Option<f64> {
+pub fn decimal_year(utc: DateTime) -> Option<f64>
+    ensures missing { (result ≡ None) ↔ ¬ specs.Stamp utc }
+    ensures ieee { (y : _) → result ≡ Some y → specs.DecimalYear utc y }
+{
     let year = utc.date.year;
     let start = Date { year, month: 1, day: 1 }.day_number()?;
-    let days = utc.date.day_number()?.checked_sub(start)?;
-    let length = if year == 1582 { 355.0 } else if utc.date.leap() { 366.0 } else { 365.0 };
+    let days = utc.date.day_number()? - start;
+    let length = f64::from(year_length(utc.date));
     Some(f64::from(year).add(f64::rounded_from(days).add(utc.fraction()?).div(length)))
+}
+
+fn year_length(date: Date) -> i32
+    ensures { specs.Valid date → result ≡ specs.year_length date.year }
+    ensures bounds { (pos 355 ≤ℤ result) × (result ≤ℤ pos 366) }
+{
+    if date.year == 1582 { 355 } else if date.leap() { 366 } else { 365 }
 }
 
 fn horner(x: f64, descending: &[f64]) -> f64 {

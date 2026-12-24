@@ -8,10 +8,13 @@ from Rattle.calendar.types use
     Date, DateTime, YEAR_LIMIT, MARCH_EPOCH, JULIAN_ORIGIN, GREGORIAN_ORIGIN, REFORM_DAY,
     NANOS_PER_SECOND, UNIX_EPOCH_DAY, SECONDS_PER_DAY, FIRST_DAY_NUMBER, LAST_DAY_NUMBER
 from RattleGenerated.Prelude use
-    pos, cond, ℕ, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌<◌, ◌<ℤ◌, ◌≤ℤ◌, ◌≡◌, ◌⊎◌
-from RattleIeee.Compare use lt
+    pos, cond, ℕ, ℤ, ◌+◌, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌<◌, ◌<ℤ◌, ◌≤ℤ◌, ◌≡◌, ◌⊎◌
+from native.List use length, get_or
+from std.List use List
+from RattleIeee.Compare use lt, eq
+from RattleIeee.Arithmetic use mul_add
 from RattleIeee.Float use Float, fin, with_sign, binary64
-from Rattle.core.specs.Numbers.F64 use rounded
+from Rattle.core.specs.Numbers.F64 use rounded, zero, forget_nan_bits
 from Rattle.core.specs.Numbers.F64.Operators use IsSum, IsDifference, IsQuotient
 from Rattle.core.specs.Numbers.F64.Plain use is_finite
 from std.Bool use false, true
@@ -70,6 +73,34 @@ Fraction t fraction =
     IsQuotient binary64 (rounded (pos t.nanosecond)) (rounded (pos NANOS_PER_SECOND)) subsecond ×
     IsSum binary64 (rounded (clock t)) subsecond elapsed ×
     IsQuotient binary64 elapsed (rounded SECONDS_PER_DAY) fraction
+
+abbrev pub month_start : ℤ → ℤ → ℤ
+month_start y m = number (record { year = y; month = m; day = pos 1 })
+
+abbrev pub year_length : ℤ → ℤ
+year_length y = month_start (y +ℤ pos 1) (pos 1) -ℤ month_start y (pos 1)
+
+-- A sample exactly at the final epoch is sufficient on its own.
+abbrev pub Covered : List Float → ℕ → Float → Type 0
+Covered samples i t =
+    (i < length samples) × ((eq t zero ≡ true) ⊎ (i + 1 < length samples))
+
+abbrev pub Interpolated : List Float → ℕ → Float → Float → Type 0
+Interpolated samples i t value =
+    let a = get_or samples i zero in
+    let b = get_or samples (i + 1) zero in
+    ((eq t zero ≡ true) × (value ≡ a)) ⊎
+    ((eq t zero ≡ false) × (delta : Float) × IsDifference binary64 b a delta ×
+        (forget_nan_bits value ≡ mul_add binary64 delta t a))
+
+abbrev pub DecimalYear : DateTime → Float → Type 0
+DecimalYear t value =
+    let y = t.date.year in
+    let day = number t.date -ℤ month_start y (pos 1) in
+    (fraction : Float) × (elapsed : Float) × (part : Float) ×
+    Fraction t fraction × IsSum binary64 (rounded day) fraction elapsed ×
+    IsQuotient binary64 elapsed (rounded (year_length y)) part ×
+    IsSum binary64 (rounded y) part value
 
 -- Keep rotation at the resolution of a fraction of a day. Each operator
 -- specifies its own IEEE 754 rounding, including the DUT1 correction.

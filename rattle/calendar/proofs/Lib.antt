@@ -8,9 +8,10 @@ from RattleGenerated.Prelude use Some, pos, ◌⊎◌, ℤ, ◌-ℤ◌, ◌+ℤ�
 from std.Logic use inl, inr, ◌↔◌
 from std.Path use ap, sym, ◌∙◌
 from Rattle.calendar.types use Date, DateTime, UNIX_EPOCH_DAY, SECONDS_PER_DAY, YEAR_LIMIT, REFORM_DAY
-from Rattle.calendar.specs use Valid, Next, number, Stamp, seconds, Clock, clock, HasDay
+from Rattle.calendar.specs use Valid, Next, number, Stamp, seconds, Clock, clock, HasDay, month_start
 from RattleIntegers.Integer use neg_ℤ
 from RattleIntegers.Proofs.Integer use integers
+from Rattle.core.specs.Lemmas.Auto use with_elements
 use Rattle.calendar.crate.needs as needs
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 
@@ -25,9 +26,6 @@ reform :
 reform = grind integers
 
 -- Disjoint year and month intervals reduce uniqueness to the labels in one month.
-abbrev month_start : ℤ → ℤ → ℤ
-month_start y m = number (record { year = y; month = m; day = pos 1 })
-
 year_lo : (a : Date) → Valid a → month_start a.year (pos 1) ≤ℤ number a
 year_lo a va = grind integers
 
@@ -152,3 +150,25 @@ impl-DateTime-julian_parts-returns-clause-ieee it p ok =
     let day = (it.day_number.ensures.exact _).0 it.in_ok-day_number.is in
     (it.in_ok-fraction.field-0, it.fraction.ensures.ieee _ it.in_ok-fraction.is,
         grind_qf (it.julian_parts.ensures.ieee p ok, day.1))
+
+pub delta_t-decimal_year-returns-clause-ieee {𝓁} : needs.delta_t-decimal_year-returns-clause-ieee-goal {𝓁}
+delta_t-decimal_year-returns-clause-ieee it y ok =
+    let start = (it.day_number-start.ensures.exact _).0 it.in_ok-start.is in
+    let day = (it.day_number.ensures.exact _).0 it.in_ok-day_number.is in
+    (it.in_ok-fraction.field-0, it.add.result, it.div.result,
+        it.fraction.ensures.ieee _ it.in_ok-fraction.is,
+        grind_qf (start.1, day.1), grind_qf (it.year_length.ensures.value day.0), grind_qf)
+
+pub delta_t-observed-returns {𝓁} : needs.delta_t-observed-returns-goal {𝓁}
+delta_t-observed-returns it t ok =
+    (((it.day_number-number.ensures.exact _).0 it.in_ok-number.is).0,
+        grind only (integers, it.fraction-fraction.ensures.missing, it.in_ok-fraction.is))
+
+pub delta_t-interpolate-returns-then-fraction-eq0-clause-ieee {𝓁} :
+    needs.delta_t-interpolate-returns-then-fraction-eq0-clause-ieee-goal {𝓁}
+delta_t-interpolate-returns-then-fraction-eq0-clause-ieee it v ok =
+    inl (grind with_elements, grind with_elements)
+
+pub delta_t-interpolate-returns-clause-ieee {𝓁} : needs.delta_t-interpolate-returns-clause-ieee-goal {𝓁}
+delta_t-interpolate-returns-clause-ieee it v ok =
+    inr (grind with_elements, it.sub.result, grind with_elements, grind with_elements)
