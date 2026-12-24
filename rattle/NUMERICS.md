@@ -31,6 +31,8 @@ Each limit in the table includes the conversion from UTC and is an absolute erro
 
 ## Time and ephemeris
 
+The [calendar contracts](calendar/specs/Lib.antt) count the year from one January 1 to the next. Bounding the clock fraction and rounding the elapsed days, division and final sum limits the error in the decimal year to 5e-13 years. For observed ΔT the checker bounds the two samples and the interpolation fraction. For the estimate it bounds each Horner polynomial on its own closed interval and the long-term parabola on the full date range. Both paths give a magnitude below one day, so the automatic value fits the same input limit as an explicit ΔT. At a piecewise boundary either branch is included in this range check.
+
 The calculation retains a fractional day relative to noon. In equation 28 the integer part of one rotation per day vanishes modulo 360°. Keeping the fraction separate preserves the diurnal rotation even when distinct instants round to one Julian day. Ephemeris centuries use the integer day difference from J2000 before adding the fraction and ΔT. The bound also includes rounding the offsets of the event samples.
 
 From J2000, 4,001 years of 366 days cover the supported years -2000 through 6000. Ten extra days cover conversion to local time and back (each offset under 26 hours), the clock within the date, DUT1 (under one second), ΔT (at most one day), the furthest event sample (1.5 days) and rounding. The resulting epoch fits within 40.1 centuries or 4.01 millennia in absolute value.

@@ -45,6 +45,7 @@ position = source("src/position.rt")
 clock = source("src/time.rt")
 events = source("src/solar_time.rt")
 calendar = source("calendar/src/lib.rt")
+delta_t = source("calendar/src/delta_t.rt")
 
 
 def reviewed(contents, digest):
@@ -56,10 +57,11 @@ def reviewed(contents, digest):
 reviewed(lib + earth + nutation, "b2885c3e9e5dbdde1e281c23a7ae8b2314dac7e1092a0342c5b1c9461cc467c0")
 reviewed(events, "5fb40cd2708227dfc14f87bfe58af5c86d3e797677ec3a41047fc297b06616b2")
 reviewed(calendar, "cd86dee8ee07a130f5135718544c58877ace3b07dce3fbd75d7ea2a9d494902b")
-reviewed(sky, "1d0b5c5c02dbf0d6b37cda6167dc5966e51e109fc00745c7cc21731dbe3cbd86")
-reviewed(position, "92e3b00f94952fbfeae439bfd4a0bde842d251e8acc6eaf6644e09a315d2b154")
-reviewed(clock, "b81bab67e6246faaa6f3599a44f35eaa07b1be714762d2055a62800fb88af2e2")
-reviewed(site, "da3c1a82c37a053da04a52b0abc12b9ebfc0c8b16e2c5ced062a9e4b07ca6ffb")
+reviewed(delta_t, "04f6e31d8ef4e1597a3337959c2e0c9776afe333d9dade87df111cd8e57566a4")
+reviewed(sky, "b80909fc3dd3e2daf69854725c39cf0b3b01d9ccd7e8f89a4bb23048cdc57e8f")
+reviewed(position, "f31c1550fd28b8f877b6ed2201f30bafd01ed89c9182545bd67ce009db642544")
+reviewed(clock, "068b55ea1f059236603eab2378496eb03eb1ee5bfa74e5adcda87ba351ae6420")
+reviewed(site, "eac0d1df4ae0156d0f58b425f7e5238cc76e094d4145fbc6bbfee77cb7a97802")
 reviewed(types, "0cd9adca9c469aaf20f63285e00b66ee15852e8766ed0070d258cb180dc80e55")
 
 
@@ -162,8 +164,8 @@ assert bias == 3 * 2**51 and len(coeff) == 8
 years = max(2000 - integer(clock, "MIN_SPA_YEAR"), integer(clock, "MAX_SPA_YEAR") - 2000) + 1
 assert integer(clock, "MAX_OFFSET_SECONDS") < 26 * 3600
 DAYS = Q(years * 366 + 10)
-CENTURY = constant(sky, "DAYS_PER_CENTURY")
-assert DAYS / CENTURY < T
+CENTURY = Q(integer(sky, "DAYS_PER_CENTURY"))
+assert 0 < CENTURY < 2**53 and DAYS / CENTURY < T
 assert neg_rev == -360 and quarter == 90 and binary(quarter * radians) == half_pi
 assert all(binary(p / 2) == half_pi for p in PI)
 
@@ -277,14 +279,53 @@ scale = constant(earth, "SCALE")
 orders = {"L": 6, "B": 2, "R": 5}
 
 
+def automatic_delta_t(fraction, seconds):
+    # The calendar proves the year length as a difference of January day
+    # numbers. A valid date precedes the next January and starts at ordinal 0.
+    first, last = integer(clock, "MIN_SPA_YEAR"), integer(clock, "MAX_SPA_YEAR")
+    elapsed = Bound(365) + fraction
+    decimal_year = Bound(max(abs(first), abs(last))) + elapsed.divided(355)
+    check("decimal year (yr)", decimal_year.error, "5e-13")
+    low, high = first - decimal_year.error, last + 1 + decimal_year.error
+
+    # A fused interpolation can use a daily fraction or a monthly fraction
+    # with at most 30 elapsed whole days and at least 28 calendar days.
+    data = delta_t.split("const MONTHLY:")[1]
+    sample = Bound(max(abs(binary(Q(x))) for x in re.findall(r"\d[\d_]*\.[\d_]+", data)))
+    monthly = (Bound(30) + fraction).divided(28)
+    observed = sample + (sample + sample) * Bound(max(monthly.peak, fraction.peak))
+
+    # Bound each polynomial on its own closed interval. At a join either
+    # adjacent formula is safe, even if the decimal year rounded onto the join.
+    centuries = Bound(max(abs(low - 1820), abs(high - 1820))).rounded().divided(100)
+    secular = Bound(32) * (centuries * centuries) + Bound(20)
+    transition = secular + literal(Q("0.5628")) * Bound(2150 - 2050)
+    worst = max(observed.peak, transition.peak)
+    pieces = re.findall(
+        r"if y >=? (-?[\d.]+) \{\s*horner\(y(?:\.sub\(([\d.]+)\))?"
+        r"(?:\.div\(([\d.]+)\))?, &\[([^\]]+)\]\)",
+        delta_t,
+    )
+    assert len(pieces) == delta_t.count("horner(y")
+    upper = Q(2050)
+    for lower, origin, divisor, row in pieces:
+        lower, center = Q(lower), Q(origin or 0)
+        assert lower < upper
+        x = Bound(max(abs(lower - center), abs(upper - center))).rounded().divided(Q(divisor or 1))
+        worst = max(worst, horner(x, [literal(Q(v)) for v in reversed(row.split(","))]).peak)
+        upper = lower
+    check("automatic |ΔT| (s)", worst, seconds)
+
+
 def time_scales():
     seconds = integer(calendar, "SECONDS_PER_DAY")
     nanos = integer(calendar, "NANOS_PER_SECOND")
-    epoch = constant(sky, "J2000")
+    epoch = Q(integer(sky, "J2000"))
     assert max(nanos, seconds) < 2**53 and 2 * (epoch + DAYS) < 2**53
     # Subtracting the J2000 day number is exact. Only round after adding the
     # short UT1 or TT phase, measured from noon, to the integer day difference.
     utc = (Bound(seconds - 1) + Bound(nanos - 1).divided(nanos)).divided(seconds)
+    automatic_delta_t(utc, seconds)
     phase = utc + Bound(Q(1, 2)) + Bound(1).divided(seconds)
     tt = phase + Bound(seconds).divided(seconds)
     jd = Bound(epoch + DAYS, phase.error).rounded()
