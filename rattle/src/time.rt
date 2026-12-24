@@ -184,7 +184,9 @@ impl<'a> SpaDateTime<'a> {
         self.dut1
     }
 
-    pub fn julian_day(self) -> Result<Finite, SpaTimeError> {
+    pub fn julian_day(self) -> Result<Finite, SpaTimeError>
+        ensures { (jd : _) → result ≡ Ok jd → civil.JulianDay self.utc self.dut1 jd }
+    {
         Finite::checked(self.utc.julian_day(self.dut1).ok_or(SpaTimeError::InvalidDateTime)?)
     }
 

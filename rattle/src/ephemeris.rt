@@ -8,10 +8,14 @@ use core::ops::{Add, Div, Mul, Sub};
 
 pub use series::{arguments, corrections as nutation_in_longitude_and_obliquity, radius as earth_radius_vector};
 
+ghost { from Rattle.core.specs.Numbers.F64.Operators use IsSum, IsDifference, IsQuotient, IsNegation };
+ghost { from Rattle.core.specs.Numbers.F64 use rounded };
+ghost { from RattleIeee.Float use binary64 };
+
 pub const TURN: f64 = crate::types::FULL_TURN as f64;
 pub const ARCSECONDS_PER_DEGREE: f64 = 3600.0;
-const J2000: f64 = 2451545.0;
-const DAYS_PER_CENTURY: f64 = 36525.0;
+const J2000: i32 = 2451545;
+const DAYS_PER_CENTURY: i32 = 36525;
 const SIDEREAL_DRIFT: f64 = 0.98564736629;
 const SIDEREAL_QUADRATIC: f64 = 0.000387933;
 const SIDEREAL_CUBIC_DIVISOR: f64 = 38710000.0;
@@ -51,17 +55,26 @@ pub(crate) fn unit(value: f64) -> f64 {
 }
 
 #[inline]
-pub fn julian_ephemeris_day(julian_day: f64, delta_t_seconds: f64) -> f64 {
+pub fn julian_ephemeris_day(julian_day: f64, delta_t_seconds: f64) -> f64
+    ensures { specs.Terrestrial julian_day delta_t_seconds result }
+{
     julian_day.add(delta_t_seconds.div(f64::rounded_from(calendar::SECONDS_PER_DAY)))
 }
 
 #[inline]
-pub fn julian_century(julian_day: f64) -> f64 {
-    julian_day.sub(J2000).div(DAYS_PER_CENTURY)
+pub fn julian_century(julian_day: f64) -> f64
+    ensures {
+        (days : _) × IsDifference binary64 julian_day (rounded types.ephemeris-J2000) days ×
+        IsQuotient binary64 days (rounded types.ephemeris-DAYS_PER_CENTURY) result
+    }
+{
+    julian_day.sub(J2000 as f64).div(DAYS_PER_CENTURY as f64)
 }
 
 #[inline]
-pub fn julian_ephemeris_millennium(century: f64) -> f64 {
+pub fn julian_ephemeris_millennium(century: f64) -> f64
+    ensures { IsQuotient binary64 century (rounded (pos 10)) result }
+{
     century.div(10.0)
 }
 
@@ -74,29 +87,39 @@ pub(crate) struct Epoch {
 }
 
 impl Epoch {
-    pub(crate) fn new(parts: (f64, f64), delta_t: f64) -> Self {
+    pub(crate) fn new(parts: (f64, f64), delta_t: f64) -> Self
+        ensures { (result.noon ≡ parts.0) × (result.ut ≡ parts.1) × specs.Terrestrial parts.1 delta_t result.tt }
+    {
         let (noon, ut) = parts;
         Self { noon, ut, tt: julian_ephemeris_day(ut, delta_t) }
     }
 
-    pub(crate) fn day(self) -> f64 {
+    pub(crate) fn day(self) -> f64
+        ensures { IsSum binary64 self.noon self.ut result }
+    {
         self.noon.add(self.ut)
     }
 
-    pub(crate) fn ephemeris_day(self) -> f64 {
+    pub(crate) fn ephemeris_day(self) -> f64
+        ensures { IsSum binary64 self.noon self.tt result }
+    {
         self.noon.add(self.tt)
     }
 
-    pub(crate) fn century(self) -> f64 {
-        self.noon.sub(J2000).add(self.ut).div(DAYS_PER_CENTURY)
+    pub(crate) fn century(self) -> f64
+        ensures { specs.Century self.noon self.ut result }
+    {
+        self.noon.sub(J2000 as f64).add(self.ut).div(DAYS_PER_CENTURY as f64)
     }
 
-    pub(crate) fn ephemeris_century(self, offset_days: f64) -> f64 {
-        self.noon.sub(J2000).add(self.tt.add(offset_days)).div(DAYS_PER_CENTURY)
+    pub(crate) fn ephemeris_century(self, offset_days: f64) -> f64
+        ensures { specs.SampleCentury self.noon self.tt offset_days result }
+    {
+        self.noon.sub(J2000 as f64).add(self.tt.add(offset_days)).div(DAYS_PER_CENTURY as f64)
     }
 
     pub(crate) fn mean_sidereal_time(self) -> f64 {
-        sidereal_rotation(self.noon.sub(J2000).add(self.ut), self.ut)
+        sidereal_rotation(self.noon.sub(J2000 as f64).add(self.ut), self.ut)
     }
 
     // Differentiate equation 28 at the day boundary. The rounded rate
@@ -104,7 +127,7 @@ impl Epoch {
     pub(crate) fn sidereal_rate(self) -> f64 {
         let jc = self.century();
         let slope = (-3.0_f64).div(SIDEREAL_CUBIC_DIVISOR).mul_add(jc, SIDEREAL_QUADRATIC.mul(2.0));
-        jc.div(DAYS_PER_CENTURY).mul_add(slope, TURN.add(SIDEREAL_DRIFT))
+        jc.div(DAYS_PER_CENTURY as f64).mul_add(slope, TURN.add(SIDEREAL_DRIFT))
     }
 }
 
@@ -122,7 +145,9 @@ pub fn geocentric_longitude(longitude: f64) -> f64 {
 }
 
 #[inline]
-pub fn geocentric_latitude(latitude: f64) -> f64 {
+pub fn geocentric_latitude(latitude: f64) -> f64
+    ensures { IsNegation latitude result }
+{
     -latitude
 }
 
@@ -134,7 +159,9 @@ pub fn mean_obliquity_of_ecliptic_arcseconds(millennium: f64) -> f64 {
 }
 
 #[inline]
-fn corrected_obliquity(mean_arcseconds: f64, nutation: f64) -> f64 {
+fn corrected_obliquity(mean_arcseconds: f64, nutation: f64) -> f64
+    ensures { specs.Obliquity mean_arcseconds nutation result }
+{
     mean_arcseconds.div(ARCSECONDS_PER_DEGREE).add(nutation)
 }
 
@@ -143,12 +170,16 @@ pub fn true_obliquity_of_ecliptic(millennium: f64, nutation: f64) -> f64 {
 }
 
 #[inline]
-pub fn aberration_correction(radius: f64) -> f64 {
+pub fn aberration_correction(radius: f64) -> f64
+    ensures { specs.DistanceCorrection specs.aberration radius result }
+{
     (-ABERRATION_ARCSECONDS).div(ARCSECONDS_PER_DEGREE.mul(radius))
 }
 
 #[inline]
-pub fn apparent_sun_longitude(geocentric: f64, nutation: f64, aberration: f64) -> f64 {
+pub fn apparent_sun_longitude(geocentric: f64, nutation: f64, aberration: f64) -> f64
+    ensures { specs.Apparent geocentric nutation aberration result }
+{
     geocentric.add(nutation).add(aberration)
 }
 
@@ -164,11 +195,11 @@ pub fn equatorial(apparent_longitude: f64, latitude: f64, obliquity: f64) -> (f6
 }
 
 pub fn mean_sidereal_time(julian_day: f64) -> f64 {
-    sidereal_rotation(julian_day.sub(J2000), julian_day.fract())
+    sidereal_rotation(julian_day.sub(J2000 as f64), julian_day.fract())
 }
 
 fn sidereal_rotation(days: f64, phase: f64) -> f64 {
-    let jc = days.div(DAYS_PER_CENTURY);
+    let jc = days.div(DAYS_PER_CENTURY as f64);
     let cubic = (-1.0_f64).div(SIDEREAL_CUBIC_DIVISOR).mul_add(jc, SIDEREAL_QUADRATIC);
     let polynomial = jc.mul(jc).mul_add(cubic, 280.46061837);
     // The integer part of 360 degrees per day vanishes modulo a full turn.
@@ -197,6 +228,7 @@ pub fn equation_of_time(mean: f64, ascension: f64, nutation: f64, obliquity: f64
 #[derive(Clone, Copy)]
 pub(crate) struct Ephemeris {
     pub longitude: f64,
+    pub geocentric_longitude: f64,
     pub latitude: f64,
     pub radius: f64,
     pub nutation_longitude: f64,
@@ -210,7 +242,13 @@ pub(crate) struct Ephemeris {
 }
 
 impl Ephemeris {
-    pub fn at(century: f64) -> Self {
+    pub fn at(century: f64) -> Self
+        ensures {
+            specs.Obliquity result.mean_obliquity result.nutation_obliquity result.true_obliquity ×
+            specs.DistanceCorrection specs.aberration result.radius result.aberration ×
+            specs.Apparent result.geocentric_longitude result.nutation_longitude result.aberration result.apparent_longitude
+        }
+    {
         let t = julian_ephemeris_millennium(century);
         let longitude = earth_heliocentric_longitude(t);
         let latitude = earth_heliocentric_latitude(t);
@@ -219,10 +257,11 @@ impl Ephemeris {
         let mean_obliquity = mean_obliquity_of_ecliptic_arcseconds(t);
         let true_obliquity = corrected_obliquity(mean_obliquity, nutation_obliquity);
         let aberration = aberration_correction(radius);
-        let apparent_longitude = apparent_sun_longitude(geocentric_longitude(longitude), nutation_longitude, aberration);
+        let geocentric = geocentric_longitude(longitude);
+        let apparent_longitude = apparent_sun_longitude(geocentric, nutation_longitude, aberration);
         let (right_ascension, declination) = equatorial(apparent_longitude, geocentric_latitude(latitude), true_obliquity);
         Self {
-            longitude, latitude, radius, nutation_longitude, nutation_obliquity,
+            longitude, geocentric_longitude: geocentric, latitude, radius, nutation_longitude, nutation_obliquity,
             mean_obliquity, true_obliquity, aberration, apparent_longitude, right_ascension, declination,
         }
     }

@@ -3,6 +3,9 @@
 
 -- IEEE binary64 encodes both infinities and NaNs with an all-ones exponent.
 
+from RattleGenerated.Prelude use ThisTarget
+mod Encoding ⦃this_target : ThisTarget⦄ where
+
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌
 from Rattle.helioxide.specs use exponent, exponent_mask, to_bits
 from Rattle.core.specs.Numbers.F64.Plain use is_finite

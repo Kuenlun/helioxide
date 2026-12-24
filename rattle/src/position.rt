@@ -50,6 +50,10 @@ pub struct SolarPosition {
 impl SolarPosition {
     pub fn compute(datetime: SpaDateTime<'_>, observer: Observer) -> Result<Self, SpaTimeError>
         ensures { (p : _) → result ≡ Ok p → specs.Coordinates p }
+        ensures corrections { (p : _) → result ≡ Ok p → specs.Corrections p }
+        ensures epoch {
+            (p : _) → result ≡ Ok p → (delta_t : _) × specs.Epoch datetime.utc datetime.dut1 delta_t p
+        }
     {
         Self::compute_with_delta_t(datetime, datetime.delta_t_seconds()?.get(), observer)
     }
@@ -58,6 +62,10 @@ impl SolarPosition {
         datetime: SpaDateTime<'_>, delta_t: f64, observer: Observer,
     ) -> Result<Self, SpaTimeError>
         ensures { (p : _) → result ≡ Ok p → specs.Coordinates p }
+        ensures corrections { (p : _) → result ≡ Ok p → specs.Corrections p }
+        ensures epoch {
+            (p : _) → result ≡ Ok p → specs.Epoch datetime.utc datetime.dut1 delta_t p
+        }
     {
         time::validate_delta_t(delta_t)?;
         let parts = datetime.utc().julian_parts(datetime.dut1()).ok_or(SpaTimeError::InvalidDateTime)?;
@@ -92,7 +100,7 @@ impl SolarPosition {
             earth_heliocentric_longitude: Finite::direction(sun.longitude)?,
             earth_heliocentric_latitude: Finite::latitude(sun.latitude)?,
             earth_radius_vector: Finite::in_domain(sun.radius, sun.radius > 0.0)?,
-            geocentric_longitude: Finite::direction(ephemeris::geocentric_longitude(sun.longitude))?,
+            geocentric_longitude: Finite::direction(sun.geocentric_longitude)?,
             geocentric_latitude: Finite::latitude(ephemeris::geocentric_latitude(sun.latitude))?,
             mean_elongation_moon_sun: Finite::checked(x0)?,
             mean_anomaly_sun: Finite::checked(x1)?,
@@ -118,7 +126,7 @@ impl SolarPosition {
             topocentric_elevation_unrefracted: Finite::latitude(elevation)?,
             atmospheric_refraction: Finite::checked(refraction)?,
             topocentric_elevation_corrected: Finite::checked(corrected)?,
-            topocentric_zenith: Finite::checked(horizontal::topocentric_zenith_angle(elevation, refraction))?,
+            topocentric_zenith: Finite::checked(horizontal::zenith_from_elevation(corrected))?,
             astronomers_azimuth: Finite::direction(azimuth)?,
             astronomers_azimuth_signed: Finite::rotation(ephemeris::signed_angle(azimuth))?,
             topocentric_azimuth: Finite::direction(horizontal::topocentric_azimuth_angle(azimuth))?,
