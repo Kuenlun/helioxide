@@ -40,17 +40,21 @@ pub fn julian_day(datetime: &SpaDateTime) -> f64 {
     julian_day_utc(datetime.utc(), datetime.dut1())
 }
 
-pub(crate) fn julian_day_utc(dt: DateTime, dut1: f64) -> f64 {
+fn julian_day_utc(dt: DateTime, dut1: f64) -> f64 {
+    julian_day_and_phase(dt, dut1).0
+}
+
+/// Julian day and its fractional turn from noon, before adding the day number.
+pub(crate) fn julian_day_and_phase(dt: DateTime, correction_seconds: f64) -> (f64, f64) {
     if is_gregorian_reform_gap(dt.date()) {
-        return f64::NAN;
+        return (f64::NAN, f64::NAN);
     }
 
     let seconds_of_minute =
-        f64::from(dt.second()) + f64::from(dt.subsec_nanosecond()) / 1.0e9_f64 + dut1;
-    let day_decimal = f64::from(dt.day())
-        + (f64::from(dt.hour())
-            + (f64::from(dt.minute()) + seconds_of_minute / 60.0_f64) / 60.0_f64)
-            / 24.0_f64;
+        f64::from(dt.second()) + f64::from(dt.subsec_nanosecond()) / 1.0e9_f64 + correction_seconds;
+    let clock = (f64::from(dt.hour())
+        + (f64::from(dt.minute()) + seconds_of_minute / 60.0_f64) / 60.0_f64)
+        / 24.0_f64;
 
     // January and February count as months 13 and 14 of the previous year.
     let (year, month) = if dt.month() < 3 {
@@ -62,15 +66,14 @@ pub(crate) fn julian_day_utc(dt: DateTime, dut1: f64) -> f64 {
         (f64::from(dt.year()), f64::from(dt.month()))
     };
 
-    let julian_day = (365.25 * (year + 4716.0)).floor()
+    let mut midnight = (365.25 * (year + 4716.0)).floor()
         + int(30.6001 * (month + 1.0))
-        + (day_decimal - 1_524.5_f64);
+        + (f64::from(dt.day()) - 1_524.5_f64);
     if (dt.year(), dt.month(), dt.day()) >= FIRST_GREGORIAN_DATE {
         let a = int(year / 100.0);
-        julian_day + (2.0 - a + int(a / 4.0))
-    } else {
-        julian_day
+        midnight += 2.0_f64 - a + int(a / 4.0);
     }
+    (midnight + clock, clock - 0.5)
 }
 
 /// Calendar date corresponding to `julian_day` (UT), projected onto `tz`.

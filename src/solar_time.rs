@@ -20,11 +20,12 @@ use jiff::{
 use crate::SpaDateTime;
 use crate::geocentric::Ephemeris;
 use crate::julian::{
-    julian_day_utc, julian_ephemeris_century, julian_ephemeris_day, julian_ephemeris_millennium,
+    julian_day_and_phase, julian_ephemeris_century, julian_ephemeris_day,
+    julian_ephemeris_millennium,
 };
 use crate::nutation::nutation_in_longitude_and_obliquity;
 use crate::obliquity::true_obliquity_of_ecliptic;
-use crate::sidereal::{apparent_sidereal_time, mean_sidereal_time};
+use crate::sidereal::{apparent_sidereal_time, mean_sidereal_time_with_phase};
 use crate::spa::Observer;
 
 /// Solar disk radius `0.26667°` plus horizon refraction `0.5667°`, negated.
@@ -311,13 +312,17 @@ impl SolarDay {
         let tz = datetime.datetime().time_zone();
         let utc_anchor =
             local_civil_day_anchor(datetime.datetime()).ok_or(SpaTimeError::EventOutOfRange)?;
-        let jd_0 = utc_anchor.julian_day(datetime.dut1());
+        let (jd_0, phase) = utc_anchor.day_and_phase(datetime.dut1());
         let jde_0 = julian_ephemeris_day(jd_0, delta_t_seconds);
         let jce_0 = julian_ephemeris_century(jde_0);
         let jme_0 = julian_ephemeris_millennium(jce_0);
         let (delta_psi_0, delta_epsilon_0) = nutation_in_longitude_and_obliquity(jce_0);
         let epsilon_0 = true_obliquity_of_ecliptic(jme_0, delta_epsilon_0);
-        let nu = apparent_sidereal_time(mean_sidereal_time(jd_0), delta_psi_0, epsilon_0);
+        let nu = apparent_sidereal_time(
+            mean_sidereal_time_with_phase(jd_0, phase),
+            delta_psi_0,
+            epsilon_0,
+        );
 
         // Centre the TT samples on civil midday so both adjacent events
         // stay near the interpolation nodes, even when they cross UTC midnight.
@@ -402,7 +407,7 @@ fn event_datetime(
                 .ok()
                 .map(|instant| instant.to_zoned_datetime(timezone.clone()))
         }
-        DayStart::Historical(jd) => crate::julian::calendar_datetime(
+        DayStart::Historical { jd, .. } => crate::julian::calendar_datetime(
             jd + fraction_of_day,
             crate::julian::CalendarPrecision::Milliseconds,
         )
@@ -649,14 +654,19 @@ impl EventModel {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum DayStart {
     Gregorian(Timestamp),
-    Historical(f64),
+    Historical { jd: f64, phase: f64 },
 }
 
 impl DayStart {
-    fn julian_day(self, dut1: f64) -> f64 {
+    fn day_and_phase(self, dut1: f64) -> (f64, f64) {
         match self {
-            Self::Gregorian(timestamp) => julian_day_utc(Offset::UTC.to_datetime(timestamp), dut1),
-            Self::Historical(jd) => jd + dut1 / SECONDS_PER_DAY,
+            Self::Gregorian(timestamp) => {
+                julian_day_and_phase(Offset::UTC.to_datetime(timestamp), dut1)
+            }
+            Self::Historical { jd, phase } => {
+                let correction = dut1 / SECONDS_PER_DAY;
+                (jd + correction, phase + correction)
+            }
         }
     }
 }
@@ -676,9 +686,8 @@ fn local_civil_day_anchor(datetime: &ZonedDateTime) -> Option<DayStart> {
     // March 1 at a positive offset can start on a Julian leap day that
     // Jiff cannot represent. Apply the offset after converting the local label.
     let offset = f64::from(start.offset().seconds());
-    Some(DayStart::Historical(
-        julian_day_utc(start.datetime(), 0.0) - offset / SECONDS_PER_DAY,
-    ))
+    let (jd, phase) = julian_day_and_phase(start.datetime(), -offset);
+    Some(DayStart::Historical { jd, phase })
 }
 
 /// `(α, δ)` (degrees) at the given Julian Ephemeris Day.

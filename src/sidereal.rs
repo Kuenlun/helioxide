@@ -4,11 +4,15 @@
 
 //! Mean (`ν₀`) and apparent (`ν`) sidereal time at Greenwich. Section 3.8.
 
-use crate::helper::limit_degrees;
+use crate::helper::{FULL_REVOLUTION_DEGREES, limit_degrees};
 
 /// `ν₀` (degrees), wrapped into `[0°, 360°)`. Equation 28.
 #[must_use]
 pub fn mean_sidereal_time(julian_day: f64) -> f64 {
+    mean_sidereal_time_with_phase(julian_day, julian_day.fract())
+}
+
+pub(crate) fn mean_sidereal_time_with_phase(julian_day: f64, phase: f64) -> f64 {
     let days_since_j2000 = julian_day - 2_451_545.0_f64;
     let jc = days_since_j2000 / 36_525.0_f64;
 
@@ -17,7 +21,10 @@ pub fn mean_sidereal_time(julian_day: f64) -> f64 {
         (-1.0_f64 / 38_710_000.0).mul_add(jc, 0.000_387_933),
         280.460_618_37,
     );
-    let nu0 = 360.985_647_366_29_f64.mul_add(days_since_j2000, jc_polynomial);
+    // Drop whole turns modulo 360. The fast rotation keeps the UT1 precision
+    // that would be lost in a Julian day of several million days.
+    let rotation = FULL_REVOLUTION_DEGREES.mul_add(phase, jc_polynomial);
+    let nu0 = 0.985_647_366_29_f64.mul_add(days_since_j2000, rotation);
 
     limit_degrees(nu0)
 }
