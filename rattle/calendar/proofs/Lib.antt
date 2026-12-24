@@ -1,0 +1,154 @@
+-- SPDX-License-Identifier: MIT OR Apache-2.0
+-- Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Some, pos, ◌⊎◌, ℤ, ◌-ℤ◌, ◌+ℤ◌, ◌*ℤ◌, ◌≤ℤ◌, ◌<ℤ◌, ◌≡◌
+from std.Logic use inl, inr, ◌↔◌
+from std.Path use ap, sym, ◌∙◌
+from Rattle.calendar.types use Date, DateTime, UNIX_EPOCH_DAY, SECONDS_PER_DAY, YEAR_LIMIT, REFORM_DAY
+from Rattle.calendar.specs use Valid, Next, number, Stamp, seconds, Clock, clock, HasDay
+from RattleIntegers.Integer use neg_ℤ
+from RattleIntegers.Proofs.Integer use integers
+use Rattle.calendar.crate.needs as needs
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- The origin and successor rule pin the count independently of the decoding algorithm.
+epoch : number (record { year = pos 1970; month = pos 1; day = pos 1 }) ≡ UNIX_EPOCH_DAY
+epoch = grind integers
+
+reform :
+    let last : Date = record { year = pos 1582; month = pos 10; day = pos 4 } in
+    let first : Date = record { year = pos 1582; month = pos 10; day = pos 15 } in
+    Valid last × Valid first × Next last first × (number first ≡ REFORM_DAY)
+reform = grind integers
+
+-- Disjoint year and month intervals reduce uniqueness to the labels in one month.
+abbrev month_start : ℤ → ℤ → ℤ
+month_start y m = number (record { year = y; month = m; day = pos 1 })
+
+year_lo : (a : Date) → Valid a → month_start a.year (pos 1) ≤ℤ number a
+year_lo a va = grind integers
+
+year_hi : (a : Date) → Valid a → number a <ℤ month_start (a.year +ℤ pos 1) (pos 1)
+year_hi a va = grind integers
+
+year_mono : (y z : ℤ) → (neg_ℤ YEAR_LIMIT ≤ℤ y) → (y ≤ℤ z) → (z ≤ℤ YEAR_LIMIT) → month_start y (pos 1) ≤ℤ month_start z (pos 1)
+year_mono y z yl yz zh = grind integers
+
+month_lo : (a : Date) → Valid a → month_start a.year a.month ≤ℤ number a
+month_lo a va = grind integers
+
+month_hi : (a : Date) → Valid a → a.month <ℤ pos 12 → number a <ℤ month_start a.year (a.month +ℤ pos 1)
+month_hi a va hi = grind integers
+
+month_mono : (y a b : ℤ) → (neg_ℤ YEAR_LIMIT ≤ℤ y) → (y ≤ℤ YEAR_LIMIT) → (pos 1 ≤ℤ a) → (a ≤ℤ b) → (b ≤ℤ pos 12) → month_start y a ≤ℤ month_start y b
+month_mono y a b yl yh al ab bh = grind integers
+
+same_month : (a b : Date) → Valid a → Valid b → a.year ≡ b.year → a.month ≡ b.month → number a ≡ number b → a ≡ b
+same_month a b va vb yr mo eq = grind integers
+
+same_day : (a b s t : ℤ) → (pos 0 ≤ℤ s) → (s <ℤ SECONDS_PER_DAY) → (pos 0 ≤ℤ t) → (t <ℤ SECONDS_PER_DAY) →
+    (a -ℤ UNIX_EPOCH_DAY) *ℤ SECONDS_PER_DAY +ℤ s ≡ (b -ℤ UNIX_EPOCH_DAY) *ℤ SECONDS_PER_DAY +ℤ t → a ≡ b
+same_day a b s t smin smax tmin tmax eq = grind integers
+
+same_clock : (a b : DateTime) → Clock a → Clock b → clock a ≡ clock b → a.date ≡ b.date → a.nanosecond ≡ b.nanosecond → a ≡ b
+same_clock a b ca cb eq dates nanos = grind integers
+
+year_order : (a b : Date) → Valid a → Valid b → a.year <ℤ b.year → number a <ℤ number b
+year_order a b va vb lt =
+    let ordered = year_mono (a.year +ℤ pos 1) b.year (grind only (integers, va.0)) (grind only (integers, lt)) vb.1 in
+    grind only (integers, year_hi a va, ordered, year_lo b vb)
+
+month_order : (a b : Date) → Valid a → Valid b → a.year ≡ b.year → a.month <ℤ b.month → number a <ℤ number b
+month_order a b va vb eq lt =
+    let step = month_hi a va (grind only (integers, lt, vb.2.1)) in
+    let ordered = month_mono a.year (a.month +ℤ pos 1) b.month va.0 va.1
+        (grind only (integers, va.2.0)) (grind only (integers, lt)) vb.2.1 in
+    grind only (integers, step, eq, ordered, month_lo b vb)
+
+ordered_eq : (x y m n : ℤ) → (x <ℤ y → m <ℤ n) → (y <ℤ x → n <ℤ m) → m ≡ n → x ≡ y
+ordered_eq x y m n one two eq = grind integers
+
+unique_day : (a b : Date) → Valid a → Valid b → number a ≡ number b → a ≡ b
+unique_day a b va vb eq =
+    let yr = ordered_eq a.year b.year (number a) (number b) (year_order a b va vb) (year_order b a vb va) eq in
+    let mo = ordered_eq a.month b.month (number a) (number b)
+        (month_order a b va vb yr) (month_order b a vb va (sym yr)) eq in
+    same_month a b va vb yr mo eq
+
+unique_stamp : (a b : DateTime) → Stamp a → Stamp b → seconds a ≡ seconds b → a.nanosecond ≡ b.nanosecond → a ≡ b
+unique_stamp a b va vb eq nanos =
+    let day = same_day (number a.date) (number b.date) (clock a) (clock b)
+        (grind only (integers, va.1)) (grind only (integers, va.1)) (grind only (integers, vb.1)) (grind only (integers, vb.1)) eq in
+    same_clock a b va.1 vb.1 (grind only (integers, day, eq)) (unique_day a.date b.date va.0 vb.0 day) nanos
+
+next_day : (a b : Date) → Valid a → Valid b → a.year ≡ b.year → a.month ≡ b.month → b.day ≡ a.day +ℤ pos 1 → number b ≡ number a +ℤ pos 1
+next_day a b va vb yr mo day = grind integers
+
+next_month : (a : Date) → Valid a → a.month <ℤ pos 12 → ¬ HasDay a.year a.month (a.day +ℤ pos 1) → month_start a.year (a.month +ℤ pos 1) ≡ number a +ℤ pos 1
+next_month a va inside last =
+    let feb : (a.month ≡ pos 2) ⊎ ¬ (a.month ≡ pos 2) = grind integers in
+    elim feb [
+    | inl leap ↦ grind integers
+    | inr other ↦
+        let ends : (a.day ≡ pos 30) ⊎ (a.day ≡ pos 31) = grind integers in
+        elim ends [ inl short ↦ grind integers steps 8000000 | inr long ↦ grind integers ]
+    ]
+
+next_year : (a : Date) → Valid a → a.month ≡ pos 12 → ¬ HasDay a.year a.month (a.day +ℤ pos 1) → month_start (a.year +ℤ pos 1) (pos 1) ≡ number a +ℤ pos 1
+next_year a va mo last = grind integers
+
+next : (a b : Date) → Valid a → Valid b → Next a b → number b ≡ number a +ℤ pos 1
+next a b va vb step =
+    elim step [
+    | inl (yr, mo, inl day) ↦ next_day a b va vb yr mo day
+    | inl (yr, mo, inr jump) ↦ grind only (integers, yr, mo, jump)
+    | inr (last, first, inl (yr, mo)) ↦
+        let dec : a.month <ℤ pos 12 = grind only (integers, mo, vb.2.1) in
+        grind only (integers, yr, mo, first, next_month a va dec last)
+    | inr (last, first, inr (dec, jan, yr)) ↦
+        grind only (integers, jan, yr, first, next_year a va dec last)
+    ]
+
+-- A successful conversion gives the unique value satisfying its specification.
+determined : {A : Type 0} → (a b : A) (P : A → Type 0) → P a → (P a → P b → a ≡ b) → (Some a ≡ Some b) ↔ P b
+determined a b P pa unique = (λ eq. grind only (pa, eq), λ pb. ap Some (unique pa pb))
+
+pub impl-Date-from_day_number-returns-clause-exact {𝓁} : needs.impl-Date-from_day_number-returns-clause-exact-goal {𝓁}
+impl-Date-from_day_number-returns-clause-exact it d =
+    determined _ d (λ a. Valid a × (number a ≡ it.args.number))
+        it.prove
+        (λ pa pb. unique_day _ d pa.0 pb.0 (pa.1 ∙ sym pb.1))
+
+pub impl-DateTime-unix_seconds-returns-clause-exact {𝓁} : needs.impl-DateTime-unix_seconds-returns-clause-exact-goal {𝓁}
+impl-DateTime-unix_seconds-returns-clause-exact it n =
+    let day = (it.day_number.ensures.exact _).0 it.in_ok-day_number.is in
+    let time = (it.seconds_in_day.ensures.exact _).0 it.in_ok-seconds_in_day.is in
+    determined _ n (λ a. Stamp it.args.self × (a ≡ seconds it.args.self))
+        ((day.0, time.0), cc only (day.1, time.1, it.days.is))
+        (λ pa pb. pa.1 ∙ sym pb.1)
+
+pub impl-DateTime-from_unix-returns-clause-exact {𝓁} : needs.impl-DateTime-from_unix-returns-clause-exact-goal {𝓁}
+impl-DateTime-from_unix-returns-clause-exact it t =
+    determined _ t (λ a. Stamp a × (seconds a ≡ it.args.seconds) × (a.nanosecond ≡ it.args.nanosecond))
+        (grind default_tactic)
+        (λ pa pb. unique_stamp _ t pa.0 pb.0 (pa.1 ∙ sym pb.1) (pa.2 ∙ sym pb.2))
+
+pub impl-DateTime-fraction-returns-clause-ieee {𝓁} : needs.impl-DateTime-fraction-returns-clause-ieee-goal {𝓁}
+impl-DateTime-fraction-returns-clause-ieee it f ok =
+    let clock = (it.seconds_in_day.ensures.exact _).0 it.in_ok-seconds_in_day.is in
+    (it.div-subsecond.result, it.add.result,
+        grind_qf, grind_qf (clock.1), grind_qf)
+
+pub julian_parts-returns-clause-ieee {𝓁} : needs.julian_parts-returns-clause-ieee-goal {𝓁}
+julian_parts-returns-clause-ieee it p ok =
+    (grind default_tactic, it.sub.result, it.div.result,
+        grind_qf, grind_qf, grind_qf)
+
+pub impl-DateTime-julian_parts-returns-clause-ieee {𝓁} : needs.impl-DateTime-julian_parts-returns-clause-ieee-goal {𝓁}
+impl-DateTime-julian_parts-returns-clause-ieee it p ok =
+    let day = (it.day_number.ensures.exact _).0 it.in_ok-day_number.is in
+    (it.in_ok-fraction.field-0, it.fraction.ensures.ieee _ it.in_ok-fraction.is,
+        grind_qf (it.julian_parts.ensures.ieee p ok, day.1))

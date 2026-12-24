@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+//! UTC offsets from the system time zone database (TZif, RFC 9636).
+
+#![total]
+
+mod posix;
+
+const DAY: i64 = 86_400;
+const HEADER_WORDS: usize = 11;
+const HEADER_BYTES: usize = HEADER_WORDS * 4;
+const TYPE_BYTES: usize = 6;
+const MAX_TYPES: usize = 256;
+// RFC 9636 §3.2 recommends these bounds for interoperable local times.
+const MIN_OFFSET: i32 = -89_999;
+const MAX_OFFSET: i32 = 93_599;
+
+/// Seconds east of UTC at the supplied Unix second. Accepts ordinary TZif
+/// files with Unix transitions, rejecting leap-second timelines and unknown offsets.
+pub fn offset(tzif: &[u8], unix_seconds: i64) -> Option<i32>
+    ensures bounds {
+        (seconds : ℤ) → result ≡ Some seconds →
+        (types.MIN_OFFSET ≤ℤ seconds) × (seconds ≤ℤ types.MAX_OFFSET)
+    }
+    ensures truncated { length tzif.now ≤ types.HEADER_BYTES + types.TYPE_BYTES → result ≡ None }
+{
+    let period = parse(tzif)?.period(unix_seconds)?;
+    if period.defined { Some(period.seconds) } else { None }
+}
+
+/// Earliest Unix second on the local date containing `known`. Supply the
+/// date's midnight encoded as if it were UTC, before applying any offset.
+pub fn day_start(tzif: &[u8], midnight: i64, known: i64) -> Option<i64>
+    ensures {
+        (utc : ℤ) → result ≡ Some utc →
+        (utc ≤ℤ known) × (midnight ≤ℤ utc +ℤ types.MAX_OFFSET) ×
+        (utc +ℤ types.MIN_OFFSET <ℤ midnight +ℤ types.DAY)
+    }
+{
+    if midnight % DAY != 0 {
+        return None;
+    }
+    let zone = parse(tzif)?;
+    let mut period = zone.period(known)?;
+    if !period.defined || !on_date(known, period.seconds as i64, midnight) {
+        return None;
+    }
+    // No earlier second could reach this date, even with the largest offset.
+    let earliest = midnight.saturating_sub(MAX_OFFSET as i64);
+    let mut cursor = known;
+    let mut start = known;
+    while cursor >= earliest {
+        if period.start > cursor {
+            return None;
+        }
+        // A gap can skip midnight. A fold can even return to the preceding
+        // date, so search whole periods rather than bisecting the wall clock.
+        if let Some(first) = period.first(midnight, cursor) {
+            start = first;
+        }
+        if period.start <= earliest {
+            return Some(start);
+        }
+        cursor = period.start - 1;
+        period = zone.period(cursor)?;
+    }
+    None
+}
+
+fn on_date(utc: i64, shift: i64, midnight: i64) -> bool
+    ensures {
+        result ≡ true ↔ (midnight ≤ℤ utc +ℤ shift) × (utc +ℤ shift <ℤ midnight +ℤ types.DAY)
+    }
+{
+    let elapsed = utc as i128 + shift as i128 - midnight as i128;
+    elapsed >= 0 && elapsed < DAY as i128
+}
+
+#[derive(Drop)]
+struct Period {
+    start: i64,
+    seconds: i32,
+    defined: bool,
+    ghost bounded: { (types.MIN_OFFSET ≤ℤ seconds) × (seconds ≤ℤ types.MAX_OFFSET) },
+}
+
+impl Period {
+    // Intersect this UTC interval with the preimage of the local date.
+    fn first(&self, midnight: i64, end: i64) -> Option<i64>
+        ensures sound {
+            (utc : ℤ) → result ≡ Some utc →
+            (self.now.defined ≡ true) × (self.now.start ≤ℤ utc) × (utc ≤ℤ end) ×
+            (midnight ≤ℤ utc +ℤ self.now.seconds) ×
+            (utc +ℤ self.now.seconds <ℤ midnight +ℤ types.DAY)
+        }
+        ensures earliest {
+            (t : ℤ) → self.now.defined ≡ true → self.now.start ≤ℤ t → t ≤ℤ end →
+            midnight ≤ℤ t +ℤ self.now.seconds →
+            t +ℤ self.now.seconds <ℤ midnight +ℤ types.DAY →
+            (¬ (result ≡ None)) × ((utc : ℤ) → result ≡ Some utc → utc ≤ℤ t)
+        }
+    {
+        if !self.defined {
+            return None;
+        }
+        let shift = self.seconds as i64;
+        let first = self.start.max(midnight.saturating_sub(shift));
+        if first <= end && on_date(first, shift, midnight) { Some(first) } else { None }
+    }
+}
+
+fn parse(tzif: &[u8]) -> Option<Table<'_>>
+    ensures { length tzif.now ≤ types.HEADER_BYTES + types.TYPE_BYTES → result ≡ None }
+{
+    let first = table(tzif, 4)?;
+    if first.version == 0 {
+        return if first.rest.is_empty() { Some(first) } else { None };
+    }
+    if !matches!(first.version, b'2' | b'3' | b'4') {
+        return None;
+    }
+
+    // Version 2 and later include a second table with 64-bit transition times.
+    let mut zone = table(first.rest, 8)?;
+    if zone.version != first.version {
+        return None;
+    }
+    zone.rest = zone.rest.strip_prefix(b"\n")?.strip_suffix(b"\n")?;
+    Some(zone)
+}
+
+#[derive(Clone, Copy)]
+struct Table<'a> {
+    version: u8,
+    times: &'a [u8],
+    kinds: &'a [u8],
+    records: &'a [u8],
+    names: &'a [u8],
+    rest: &'a [u8],
+}
+
+impl Table<'_> {
+    fn period(self, unix_seconds: i64) -> Option<Period> {
+        let (upper, start) = if self.version == 0 {
+            let (times, _) = self.times.as_chunks::<4>();
+            let upper = times.partition_point(|t| i32::from_be_bytes(*t) as i64 <= unix_seconds);
+            let start = if upper == 0 {
+                i64::MIN
+            } else {
+                i32::from_be_bytes(*times.get(upper - 1)?) as i64
+            };
+            (upper, start)
+        } else {
+            let (times, _) = self.times.as_chunks::<8>();
+            let upper = times.partition_point(|t| i64::from_be_bytes(*t) <= unix_seconds);
+            let start = if upper == 0 {
+                i64::MIN
+            } else {
+                i64::from_be_bytes(*times.get(upper - 1)?)
+            };
+            (upper, start)
+        };
+        // The footer takes over at the last explicit transition. With no
+        // footer, only a table with no transitions specifies a fixed offset.
+        if upper == self.kinds.len() {
+            if !self.rest.is_empty() {
+                let mut period = posix::period(self.rest, unix_seconds, self.version >= b'3')?;
+                period.start = period.start.max(start);
+                return Some(period);
+            }
+            if !self.kinds.is_empty() {
+                return None;
+            }
+        }
+        // Type zero applies before the first transition.
+        let kind = if upper == 0 { 0 } else { *self.kinds.get(upper - 1)? };
+        let (records, _) = self.records.as_chunks::<TYPE_BYTES>();
+        let &[a, b, c, d, dst, name] = records.get(kind as usize)?;
+        let designation = self.names.get(name as usize..)?;
+        if dst > 1 || designation.is_empty() {
+            return None;
+        }
+        // Retain the boundary of an unspecified period so the next local
+        // date can still start at its first defined second.
+        let defined = !designation.starts_with(b"-00\0");
+        let seconds = i32::from_be_bytes([a, b, c, d]);
+        if seconds < MIN_OFFSET || seconds > MAX_OFFSET {
+            return None;
+        }
+        Some(Period { start, seconds, defined })
+    }
+}
+
+fn table(bytes: &[u8], width: usize) -> Option<Table<'_>>
+    ensures { length bytes.now ≤ types.HEADER_BYTES + types.TYPE_BYTES → result ≡ None }
+{
+    let (header, bytes) = bytes.split_at_checked(HEADER_BYTES)?;
+    let (words, _) = header.as_chunks::<4>();
+    let &[magic, version, _, _, _, ut, standard, leaps, times, types, chars] =
+        words.first_chunk::<HEADER_WORDS>()?;
+    if &magic != b"TZif" || u32::from_be_bytes(leaps) != 0 {
+        return None;
+    }
+    let version = version[0];
+    let ut = u32::from_be_bytes(ut) as usize;
+    let standard = u32::from_be_bytes(standard) as usize;
+    let transitions = u32::from_be_bytes(times) as usize;
+    let types = u32::from_be_bytes(types) as usize;
+    let chars = u32::from_be_bytes(chars) as usize;
+    if types == 0 || types > MAX_TYPES || chars == 0
+        || (ut != 0 && ut != types) || (standard != 0 && standard != types) {
+        return None;
+    }
+    let (times, bytes) = bytes.split_at_checked(transitions.checked_mul(width)?)?;
+    let (kinds, bytes) = bytes.split_at_checked(transitions)?;
+    let (records, bytes) = bytes.split_at_checked(types * TYPE_BYTES)?;
+    let (names, bytes) = bytes.split_at_checked(chars)?;
+    if !names.ends_with(b"\0") {
+        return None;
+    }
+    let rest = bytes.get(standard..)?.get(ut..)?;
+    Some(Table { version, times, kinds, records, names, rest })
+}
+
+#[cfg(test)]
+mod tests;

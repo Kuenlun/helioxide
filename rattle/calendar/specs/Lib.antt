@@ -1,0 +1,115 @@
+-- SPDX-License-Identifier: MIT OR Apache-2.0
+-- Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+from RattleGenerated.Prelude use ThisTarget
+mod specs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.calendar.types use
+    Date, DateTime, YEAR_LIMIT, MARCH_EPOCH, JULIAN_ORIGIN, GREGORIAN_ORIGIN, REFORM_DAY,
+    NANOS_PER_SECOND, UNIX_EPOCH_DAY, SECONDS_PER_DAY, FIRST_DAY_NUMBER, LAST_DAY_NUMBER
+from RattleGenerated.Prelude use
+    pos, cond, ℕ, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌<◌, ◌<ℤ◌, ◌≤ℤ◌, ◌≡◌, ◌⊎◌
+from RattleIeee.Compare use lt
+from RattleIeee.Float use Float, fin, with_sign, binary64
+from Rattle.core.specs.Numbers.F64 use rounded
+from Rattle.core.specs.Numbers.F64.Operators use IsSum, IsDifference, IsQuotient
+from Rattle.core.specs.Numbers.F64.Plain use is_finite
+from std.Bool use false, true
+from RattleIntegers.Integer use leb_ℤ, neg_ℤ, negsuc, ◌%ℤ◌, ◌/ℤ◌
+
+abbrev pub Leap : ℤ → Type 0
+Leap y = (y %ℤ pos 4 ≡ pos 0) ×
+    ((y ≤ℤ pos 1582) ⊎ ¬ (y %ℤ pos 100 ≡ pos 0) ⊎ (y %ℤ pos 400 ≡ pos 0))
+
+abbrev pub Gap : Date → Type 0
+Gap d = (d.year ≡ pos 1582) × (d.month ≡ pos 10) × (pos 4 <ℤ d.day) × (d.day <ℤ pos 15)
+
+abbrev pub HasDay : ℤ → ℤ → ℤ → Type 0
+HasDay y m d = (pos 1 ≤ℤ m) × (m ≤ℤ pos 12) × (pos 1 ≤ℤ d) × (d ≤ℤ pos 31) ×
+    ((m ≡ pos 2) → (d ≤ℤ pos 28) ⊎ ((d ≡ pos 29) × Leap y)) ×
+    (((m ≡ pos 4) ⊎ (m ≡ pos 6) ⊎ (m ≡ pos 9) ⊎ (m ≡ pos 11)) → d ≤ℤ pos 30)
+
+abbrev pub Valid : Date → Type 0
+Valid d = (neg_ℤ YEAR_LIMIT ≤ℤ d.year) × (d.year ≤ℤ YEAR_LIMIT) ×
+    HasDay d.year d.month d.day × ¬ Gap d
+
+abbrev pub InRange : ℤ → Type 0
+InRange n = (FIRST_DAY_NUMBER ≤ℤ n) × (n ≤ℤ LAST_DAY_NUMBER)
+
+-- Count completed years, leap days and months since the March epoch.
+-- The reform follows the last Julian label, October 4, 1582.
+abbrev pub number : Date → ℤ
+number d =
+    let a = (pos 14 -ℤ d.month) /ℤ pos 12 in
+    let y = d.year +ℤ MARCH_EPOCH -ℤ a in
+    let m = d.month +ℤ pos 12 *ℤ a -ℤ pos 3 in
+    let days = pos 365 *ℤ y +ℤ y /ℤ pos 4 +ℤ (pos 153 *ℤ m +ℤ pos 2) /ℤ pos 5 +ℤ d.day -ℤ pos 1 in
+    let julian = days -ℤ JULIAN_ORIGIN in
+    cond (leb_ℤ REFORM_DAY julian) (days -ℤ y /ℤ pos 100 +ℤ y /ℤ pos 400 -ℤ GREGORIAN_ORIGIN) julian
+
+abbrev pub Clock : DateTime → Type 0
+Clock t = (pos 0 ≤ℤ t.hour) × (t.hour <ℤ pos 24) ×
+    (pos 0 ≤ℤ t.minute) × (t.minute <ℤ pos 60) ×
+    (pos 0 ≤ℤ t.second) × (t.second <ℤ pos 60) × (t.nanosecond < NANOS_PER_SECOND)
+
+abbrev pub clock : DateTime → ℤ
+clock t = t.hour *ℤ pos 3600 +ℤ t.minute *ℤ pos 60 +ℤ t.second
+
+abbrev pub Stamp : DateTime → Type 0
+Stamp t = Valid t.date × Clock t
+
+abbrev pub seconds : DateTime → ℤ
+seconds t = (number t.date -ℤ UNIX_EPOCH_DAY) *ℤ SECONDS_PER_DAY +ℤ clock t
+
+abbrev pub Dut1 : Float → Type 0
+Dut1 x = lt (with_sign false x) (fin false 1 (pos 0)) ≡ true
+
+abbrev pub Fraction : DateTime → Float → Type 0
+Fraction t fraction =
+    (subsecond : Float) × (elapsed : Float) ×
+    IsQuotient binary64 (rounded (pos t.nanosecond)) (rounded (pos NANOS_PER_SECOND)) subsecond ×
+    IsSum binary64 (rounded (clock t)) subsecond elapsed ×
+    IsQuotient binary64 elapsed (rounded SECONDS_PER_DAY) fraction
+
+-- Keep rotation at the resolution of a fraction of a day. Each operator
+-- specifies its own IEEE 754 rounding, including the DUT1 correction.
+abbrev pub Parts : ℤ → Float → Float → Float → Float → Type 0
+Parts day fraction dut1 noon phase =
+    (noon ≡ rounded day) × (centered : Float) × (correction : Float) ×
+    IsDifference binary64 fraction (fin false 1 (negsuc 0)) centered ×
+    IsQuotient binary64 dut1 (rounded SECONDS_PER_DAY) correction ×
+    IsSum binary64 centered correction phase
+
+abbrev pub CivilParts : DateTime → Float → Float → Float → Type 0
+CivilParts t dut1 noon phase =
+    (fraction : Float) × Fraction t fraction × Parts (number t.date) fraction dut1 noon phase
+
+abbrev pub UnixParts : ℤ → Float → Float → Float → Type 0
+UnixParts seconds dut1 noon phase =
+    (day : ℤ) × (clock : ℤ) × (fraction : Float) ×
+    (pos 0 ≤ℤ clock) × (clock <ℤ SECONDS_PER_DAY) ×
+    ((day -ℤ UNIX_EPOCH_DAY) *ℤ SECONDS_PER_DAY +ℤ clock ≡ seconds) ×
+    IsQuotient binary64 (rounded clock) (rounded SECONDS_PER_DAY) fraction ×
+    Parts day fraction dut1 noon phase
+
+abbrev pub JulianDay : DateTime → Float → Float → Type 0
+JulianDay t dut1 value =
+    (noon : Float) × (phase : Float) × CivilParts t dut1 noon phase × IsSum binary64 noon phase value
+
+abbrev pub Finite : Float → Type 0
+Finite x = is_finite x ≡ true
+
+abbrev pub Representable : ℤ → ℕ → Type 0
+Representable s ns = (ns < NANOS_PER_SECOND) ×
+    ((FIRST_DAY_NUMBER -ℤ UNIX_EPOCH_DAY) *ℤ SECONDS_PER_DAY ≤ℤ s) ×
+    (s <ℤ (LAST_DAY_NUMBER +ℤ pos 1 -ℤ UNIX_EPOCH_DAY) *ℤ SECONDS_PER_DAY)
+
+-- Successors in the civil calendar. The reform is the only non-unit day increment.
+abbrev pub Next : Date → Date → Type 0
+Next a b =
+    ((a.year ≡ b.year) × (a.month ≡ b.month) ×
+        ((b.day ≡ a.day +ℤ pos 1) ⊎
+         ((a.year ≡ pos 1582) × (a.month ≡ pos 10) × (a.day ≡ pos 4) × (b.day ≡ pos 15))))
+    ⊎ (¬ HasDay a.year a.month (a.day +ℤ pos 1) × (b.day ≡ pos 1) ×
+        (((a.year ≡ b.year) × (b.month ≡ a.month +ℤ pos 1))
+         ⊎ ((a.month ≡ pos 12) × (b.month ≡ pos 1) × (b.year ≡ a.year +ℤ pos 1))))

@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+use super::{Date, DateTime, NANOS_PER_SECOND, REFORM_DAY, SECONDS_PER_DAY, UNIX_EPOCH_DAY, delta_t};
+use core::ops::Sub;
+
+fn midnight(year: i32, month: i32, day: i32) -> DateTime {
+    DateTime { date: Date { year, month, day }, hour: 0, minute: 0, second: 0, nanosecond: 0 }
+}
+
+#[test]
+fn every_spa_day_round_trips_in_calendar_order()
+    panics_only_if { ⊤ }
+{
+    // Count month lengths independently of the March-based conversion.
+    let mut number = 990558_i64;
+    for year in -2000_i32..6001 {
+        for month in 1_i32..13 {
+            for day in 1_i32..32 {
+                let utc = midnight(year, month, day);
+                let label = utc.date;
+                if day > label.days_in_month() || label.in_reform_gap() {
+                    assert!(label.day_number().is_none());
+                    continue;
+                }
+                assert!(number >= 990558 && number <= 3912880);
+                assert_eq!(label.day_number(), Some(number));
+                assert!(label.same(Date::from_day_number(number).unwrap()));
+                let seconds = (number - UNIX_EPOCH_DAY) * SECONDS_PER_DAY;
+                assert_eq!(utc.unix_seconds(), Some(seconds));
+                assert_eq!(DateTime::julian_parts_at_second(seconds, -0.5), utc.julian_parts(-0.5));
+                let end = DateTime::from_unix(seconds + SECONDS_PER_DAY - 1, NANOS_PER_SECOND - 1).unwrap();
+                assert!(label.same(end.date));
+                assert_eq!(end.seconds_in_day(), Some(86399));
+                number += 1;
+            }
+        }
+    }
+    assert_eq!(number, 3912881);
+}
+
+#[test]
+fn whole_seconds_share_the_calendar_and_dut1_limits()
+    panics_only_if { ⊤ }
+{
+    for seconds in [i64::MIN, i64::MAX] {
+        assert!(DateTime::julian_parts_at_second(seconds, 0.0).is_none());
+    }
+    for seconds in [-86401_i64, -1, 0, 1, 86399] {
+        let date = DateTime::from_unix(seconds, 0).unwrap();
+        for dut1 in [-1.0, -0.9, 0.0, 0.9, 1.0, f64::NAN] {
+            assert_eq!(DateTime::julian_parts_at_second(seconds, dut1), date.julian_parts(dut1));
+        }
+    }
+}
+
+#[test]
+fn reform_and_midnight_rounding_use_the_same_day()
+    panics_only_if { ⊤ }
+{
+    assert_eq!(midnight(1582, 10, 4).date.day_number(), Some(REFORM_DAY - 1));
+    assert_eq!(midnight(1582, 10, 15).date.day_number(), Some(REFORM_DAY));
+    let before = DateTime::from_julian_day(2299160.49999).unwrap();
+    let after = DateTime::from_julian_day(2299160.499999).unwrap();
+    assert_eq!(before.date.day, 4);
+    assert_eq!(before.seconds_in_day(), Some(86399));
+    assert_eq!(after.date.day, 15);
+    assert_eq!(after.seconds_in_day(), Some(0));
+    assert_eq!(midnight(-1000, 2, 29).date.day_number(), Some(1355867));
+    assert_eq!(midnight(1970, 1, 1).unix_seconds(), Some(0));
+    let last = DateTime::from_unix(-1, 0).unwrap();
+    assert!(last.date.same(midnight(1969, 12, 31).date));
+    assert_eq!(last.seconds_in_day(), Some(86399));
+}
+
+#[test]
+fn calendar_and_clock_reject_invalid_values()
+    panics_only_if { ⊤ }
+{
+    for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, f64::MAX, -f64::MAX] {
+        assert!(DateTime::from_julian_day(value).is_none());
+    }
+    for value in [i64::MIN, i64::MAX] {
+        assert!(Date::from_day_number(value).is_none());
+        assert!(DateTime::from_unix(value, 0).is_none());
+    }
+    for value in [midnight(1900, 2, 29), midnight(i32::MIN, 1, 1), midnight(i32::MAX, 1, 1),
+        midnight(2000, 0, 1), midnight(2000, 13, 1), midnight(2000, 3, 0)] {
+        assert!(value.unix_seconds().is_none());
+        assert!(delta_t::seconds(value).is_none());
+    }
+    let mut time = midnight(2024, 2, 29);
+    time.nanosecond = NANOS_PER_SECOND;
+    assert!(time.seconds_in_day().is_none());
+    time.nanosecond = 0;
+    time.second = 60;
+    assert!(time.fraction().is_none());
+    time.second = 0;
+    time.minute = 60;
+    assert!(time.julian_day(0.0).is_none());
+    time.minute = 0;
+    time.hour = 24;
+    assert!(time.unix_seconds().is_none());
+}
+
+#[test]
+fn observed_delta_t_uses_utc_fractions_and_ends_on_the_last_sample()
+    panics_only_if { ⊤ }
+{
+    assert_eq!(delta_t::observed(midnight(1973, 1, 31)), None);
+    assert_eq!(delta_t::observed(midnight(1973, 2, 1)), Some(43.4724));
+    assert!(delta_t::observed(midnight(1973, 2, 15)).unwrap().sub(43.5186).abs() < 1e-12);
+    assert_eq!(delta_t::seconds(midnight(2024, 7, 1)), Some(69.1879));
+    let mut start = midnight(2026, 9, 1);
+    assert_eq!(delta_t::observed(start), Some(69.1815466));
+    start.hour = 12;
+    assert!(delta_t::observed(start).unwrap().sub(69.1818935).abs() < 1e-12);
+    let mut end = midnight(2026, 12, 10);
+    assert_eq!(delta_t::observed(end), Some(69.2842399));
+    end.nanosecond = 1;
+    assert_eq!(delta_t::observed(end), None);
+    assert_eq!(delta_t::seconds(end), Some(delta_t::approximate(delta_t::decimal_year(end).unwrap())));
+}
+
+#[test]
+fn decimal_year_counts_real_days_in_a_reform_or_leap_year()
+    panics_only_if { ⊤ }
+{
+    assert_eq!(delta_t::decimal_year(midnight(2000, 7, 2)), Some(2000.5));
+    assert_eq!(delta_t::decimal_year(midnight(1582, 1, 1)), Some(1582.0));
+    let gap = delta_t::decimal_year(midnight(1582, 10, 15)).unwrap()
+        .sub(delta_t::decimal_year(midnight(1582, 10, 4)).unwrap());
+    assert!(gap.sub(0.0028169014084507044).abs() < 1e-12);
+    for year in [-2000, -500, 500, 1600, 1700, 1800, 1860, 1900, 1920, 1941, 1961,
+        1986, 2005, 2050, 2150, 6000] {
+        let start = midnight(year, 1, 1);
+        assert_eq!(delta_t::decimal_year(start), Some(f64::from(year)));
+        assert!(delta_t::approximate(f64::from(year)).is_finite());
+    }
+}

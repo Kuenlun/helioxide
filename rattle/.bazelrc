@@ -1,0 +1,6 @@
+build --incompatible_strict_action_env
+build --sandbox_default_allow_network=false
+build --discard_analysis_cache
+build --notrack_incremental_state
+build --define=checked=off
+test --test_output=errors

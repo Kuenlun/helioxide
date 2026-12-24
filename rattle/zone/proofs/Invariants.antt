@@ -1,0 +1,18 @@
+-- SPDX-License-Identifier: MIT OR Apache-2.0
+-- Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.zone.crate.given use day_start-given
+from Rattle.zone.types use DAY, MIN_OFFSET, MAX_OFFSET
+from RattleIntegers.Integer use positive_part, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌, ◌<ℤ◌
+
+abbrev pub day_start {𝓁} : day_start-given {𝓁, _}
+day_start = record {
+  loop-cursor = λ now.
+    (now.cursor ≤ℤ now.known) × (now.start ≤ℤ now.known)
+    × (now.midnight ≤ℤ now.start +ℤ MAX_OFFSET)
+    × (now.start +ℤ MIN_OFFSET <ℤ now.midnight +ℤ DAY);
+  loop-cursor-measure = λ now. positive_part (now.cursor -ℤ now.earliest);
+}

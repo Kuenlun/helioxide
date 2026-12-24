@@ -1,0 +1,3 @@
+module(name = "helioxide")
+
+bazel_dep(name = "rattle")
