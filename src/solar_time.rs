@@ -14,7 +14,6 @@ use crate::helper::FULL_REVOLUTION_DEGREES;
 use crate::time::{SECONDS_PER_DAY, SpaTimeError, validate_spa_time};
 use jiff::{
     SignedDuration, Timestamp, ZonedDateTime,
-    civil::Time,
     tz::{Offset, TimeZone},
 };
 
@@ -286,8 +285,8 @@ impl SolarDay {
     /// ΔT from [observations or polynomials](crate::delta_t).
     ///
     /// # Errors
-    /// Returns [`SpaTimeError`] for unsupported UTC years, invalid delta T
-    /// or unrepresentable event times.
+    /// Returns [`SpaTimeError`] for unsupported UTC years, invalid delta T,
+    /// unrepresentable event times or a local date with no solar transit.
     pub fn compute(datetime: &SpaDateTime, observer: Observer) -> Result<Self, SpaTimeError> {
         let delta_t = crate::delta_t::delta_t_seconds_for_datetime(datetime.datetime());
         Self::compute_with_delta_t(datetime, delta_t, observer)
@@ -297,8 +296,8 @@ impl SolarDay {
     /// with an explicit `ΔT = TT − UT1` (seconds).
     ///
     /// # Errors
-    /// Returns [`SpaTimeError`] for unsupported UTC years, invalid delta T
-    /// or unrepresentable event times.
+    /// Returns [`SpaTimeError`] for unsupported UTC years, invalid delta T,
+    /// unrepresentable event times or a local date with no solar transit.
     #[expect(
         clippy::similar_names,
         reason = "Keep the parameter names and grouping used by the SPA equations."
@@ -337,14 +336,18 @@ impl SolarDay {
         let (sunrise_event, sunset_event) =
             model.horizon_events(transit_event, observer.latitude());
 
-        Self::from_events(
+        let day = Self::from_events(
             utc_anchor,
             tz,
             observer.latitude(),
             transit_event,
             sunrise_event,
             sunset_event,
-        )
+        )?;
+        if day.transit.date() != datetime.datetime().date() {
+            return Err(SpaTimeError::EventOutOfRange);
+        }
+        Ok(day)
     }
 
     fn from_events(
@@ -659,28 +662,22 @@ impl DayStart {
 }
 
 fn local_civil_day_anchor(datetime: &ZonedDateTime) -> Option<DayStart> {
-    let midnight = datetime.date().to_datetime(Time::MIN);
-    // Pick the first midnight in a fold and the post-transition offset in a gap.
-    let timestamp = datetime
-        .time_zone()
-        .to_ambiguous_timestamp(midnight)
-        .earlier()
-        .ok()?;
-    if crate::julian::is_fully_gregorian_year(midnight.year()) {
-        return Some(DayStart::Gregorian(timestamp));
+    let start = datetime.start_of_day().ok()?;
+    if crate::julian::is_fully_gregorian_year(start.year()) {
+        return Some(DayStart::Gregorian(start.timestamp()));
     }
 
-    let utc = Offset::UTC.to_datetime(timestamp);
-    if crate::julian::is_gregorian_reform_gap(midnight.date())
+    let utc = Offset::UTC.to_datetime(start.timestamp());
+    if crate::julian::is_gregorian_reform_gap(start.date())
         || crate::julian::is_gregorian_reform_gap(utc.date())
     {
         return None;
     }
     // March 1 at a positive offset can start on a Julian leap day that
     // Jiff cannot represent. Apply the offset after converting the local label.
-    let offset = midnight.duration_since(utc).as_secs_f64();
+    let offset = f64::from(start.offset().seconds());
     Some(DayStart::Historical(
-        julian_day_utc(midnight, 0.0) - offset / SECONDS_PER_DAY,
+        julian_day_utc(start.datetime(), 0.0) - offset / SECONDS_PER_DAY,
     ))
 }
 
@@ -884,12 +881,28 @@ mod tests {
         );
         assert_eq!(
             super::local_civil_day_anchor(dt.datetime()).unwrap(),
-            DayStart::Gregorian(utc(2017, 10, 15, 2, 0, 0).timestamp())
+            DayStart::Gregorian(utc(2017, 10, 15, 3, 0, 0).timestamp())
         );
         let observer = Observer::try_new(-23.533, -46.625, 760.0, 1010.0, 22.0).unwrap();
         let day = SolarDay::compute_with_delta_t(&dt, REFERENCE_DELTA_T_SECONDS, observer).unwrap();
         assert!(day.sunrise.unwrap() < day.transit);
         assert!(day.transit < day.sunset.unwrap());
+    }
+
+    #[test]
+    fn a_civil_day_can_have_no_transit() {
+        for (day, zone, longitude) in [
+            (date(2026, 3, 29), "Europe/Madrid", -155.0_f64),
+            (date(2017, 10, 15), "America/Sao_Paulo", 142.0_f64),
+            (date(2026, 12, 25), "UTC", 180.0_f64),
+        ] {
+            let time = SpaDateTime::new(day.at(12, 0, 0, 0).in_tz(zone).unwrap());
+            let site = Observer::try_at_sea_level_isa(0.0, longitude).unwrap();
+            assert_eq!(
+                SolarDay::compute_with_delta_t(&time, 69.1, site),
+                Err(crate::SpaTimeError::EventOutOfRange)
+            );
+        }
     }
 
     #[test]
@@ -1412,9 +1425,16 @@ mod tests {
             event_datetime(last_julian, &TimeZone::UTC, 1.0).unwrap(),
             utc(1582, 10, 15, 0, 0, 0)
         );
-        let julian_leap_eve = super::local_civil_day_anchor(&utc(-1000, 2, 28, 0, 0, 0)).unwrap();
+        let leap_eve = SpaDateTime::new(utc(-1000, 2, 28, 0, 0, 0));
+        let julian_leap_eve = super::local_civil_day_anchor(leap_eve.datetime()).unwrap();
         assert_eq!(
             event_datetime(julian_leap_eve, &TimeZone::UTC, 1.0),
+            Err(SpaTimeError::EventOutOfRange)
+        );
+        // The sunset at 150° west falls on February 29 in the Julian calendar.
+        let western_site = Observer::try_at_sea_level_isa(0.0, -150.0).unwrap();
+        assert_eq!(
+            SolarDay::compute_with_delta_t(&leap_eve, REFERENCE_DELTA_T_SECONDS, western_site),
             Err(SpaTimeError::EventOutOfRange)
         );
         let offset = TimeZone::fixed(Offset::from_hours(14).unwrap());
