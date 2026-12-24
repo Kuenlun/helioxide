@@ -48,6 +48,16 @@ fn julian_day_utc(dt: DateTime, dut1: f64) -> f64 {
     julian_day_and_phase(dt, dut1).0
 }
 
+/// Elapsed whole days and year length on the mixed SPA calendar.
+pub(crate) fn year_days(date: Date) -> (f64, f64) {
+    let midnight = |day: Date| julian_day_utc(day.at(0, 0, 0, 0), 0.0);
+    let start = midnight(date.first_of_year());
+    (
+        midnight(date) - start,
+        midnight(date.last_of_year()) - start + 1.0_f64,
+    )
+}
+
 /// Julian day and its fractional turn from noon, before adding the day number.
 pub(crate) fn julian_day_and_phase(dt: DateTime, correction_seconds: f64) -> (f64, f64) {
     if is_gregorian_reform_gap(dt.date()) {

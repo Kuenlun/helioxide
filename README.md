@@ -41,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `Observer::try_new` takes latitude (north positive), longitude (east positive), elevation in metres, pressure in millibars and temperature in °C. Solar azimuth runs clockwise from north. A surface's rotation runs westward from south. All angles are in degrees.
 
-`SolarPosition::compute` and `SolarDay::compute` interpolate observed ΔT (TT minus UT1) and use the Espenak-Meeus polynomials outside the observation window. Use `compute_with_delta_t` for an explicit value. `SpaDateTime::try_new` accepts a DUT1 correction (UT1 minus UTC) in seconds. It defaults to zero in `SpaDateTime::new`.
+`SolarPosition::compute` and `SolarDay::compute` interpolate observed ΔT (TT minus UT1) and use the Espenak-Meeus polynomials outside the observation window. For these calculations the decimal year counts actual days in the SPA calendar, including Julian leap days and the 355 days of 1582. The standalone `delta_t` functions use Jiff’s Gregorian dates. Use `compute_with_delta_t` for an explicit value. `SpaDateTime::try_new` accepts a DUT1 correction (UT1 minus UTC) in seconds. It defaults to zero in `SpaDateTime::new`.
 
 `SolarDay` selects the transit for the input's local date. When the local date contains no transit it returns `SpaTimeError::EventOutOfRange`. It refines the horizon crossings from appendix A.2 on their actual dates, which can fall on adjacent days. For the example above, the wrapped time in table A5.1 is 00:20:19 UTC. The sunset after the selected transit occurs on October 18 at 00:18:52 UTC. Sunrise and sunset can each be absent near the poles. The calendar switches from Julian on October 4, 1582 to Gregorian on October 15, 1582.
 

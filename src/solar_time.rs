@@ -287,7 +287,7 @@ impl SolarDay {
     /// Returns [`SpaTimeError`] for unsupported UTC years, invalid delta T,
     /// unrepresentable event times or a local date with no solar transit.
     pub fn compute(datetime: &SpaDateTime, observer: Observer) -> Result<Self, SpaTimeError> {
-        let delta_t = crate::delta_t::delta_t_seconds_for_datetime(datetime.datetime());
+        let delta_t = crate::delta_t::spa_delta_t(datetime.utc());
         Self::compute_with_delta_t(datetime, delta_t, observer)
     }
 
