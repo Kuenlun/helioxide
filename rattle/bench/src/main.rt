@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+//! Match the Rust benchmark with the same prebuilt inputs, observables and median.
+
+#![never_panics]
+
+mod sweep;
+
+use core::hint::black_box;
+use core::ops::{Add, Div};
+use helioxide::{Date, DateTime, Observer, SolarDay, SolarPosition, SpaDateTime, Surface, ZonedDateTime};
+use std::io::{self, Write};
+use std::time::Instant;
+
+const CASES: u32 = 4096;
+const DELTA_T: f64 = 67.0;
+const ZA_REPEATS: u32 = 8;
+const ALL_REPEATS: u32 = 2;
+
+type Input = (SpaDateTime<'static>, Observer);
+
+fn input(i: u32) -> Option<Input> {
+    if i >= CASES {
+        return None;
+    }
+    let date = Date {
+        year: (1990 + i * 17 % 60) as i32,
+        month: (1 + i * 31 % 12) as i32,
+        day: (1 + i * 53 % 28) as i32,
+    };
+    let time = DateTime {
+        date, hour: (i * 19 % 24) as i32, minute: (i * 37 % 60) as i32,
+        second: (i * 23 % 60) as i32, nanosecond: 0,
+    };
+    let latitude = f64::from(i * 73 % 13000).mul_add(0.01, -65.0);
+    let longitude = f64::from(i * 79 % 36000).mul_add(0.01, -180.0);
+    let site = Observer::try_new(latitude, longitude, 1830.14, 820.0, 11.0).ok()?;
+    Some((SpaDateTime::new(time).ok()?, site))
+}
+
+#[unconfined]
+fn measure(cases: &[Input], surface: Surface, all: bool) -> Option<f64> {
+    let repeats = if all { ALL_REPEATS } else { ZA_REPEATS };
+    let mut samples = [0_u64; 9];
+    for sample in &mut samples {
+        let start = Instant::try_now().ok()?;
+        for _ in 0..repeats {
+            for &(time, site) in cases {
+                let position = SolarPosition::compute_with_delta_t(time, DELTA_T, site).ok()?;
+                if all {
+                    let day = SolarDay::compute_with_delta_t(time, DELTA_T, site).ok()?;
+                    let incidence = position.surface_incidence(surface).ok()?;
+                    let _ = black_box((position, incidence, day));
+                } else {
+                    let _ = black_box(position);
+                }
+            }
+        }
+        let elapsed = Instant::try_now().ok()?.duration_since(start);
+        *sample = u64::try_from(elapsed.as_nanos()).ok()?;
+    }
+    samples.sort_unstable();
+    let [_, _, _, _, median, _, _, _, _] = samples;
+    Some(f64::rounded_from(i64::try_from(median).ok()?).div(f64::from(CASES)).div(f64::from(repeats)))
+}
+
+fn seconds(value: ZonedDateTime, midnight: i64) -> Option<f64> {
+    let elapsed = value.unix_seconds.checked_sub(midnight)?;
+    Some(f64::rounded_from(elapsed).add(f64::from(value.local.nanosecond).div(1.0e9)))
+}
+
+#[unconfined]
+fn export(cases: &[Input], surface: Surface) -> Option<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "case,year,month,day,hour,minute,second,latitude,longitude,julian_day,julian_ephemeris_day,julian_century,julian_ephemeris_century,julian_ephemeris_millennium,earth_heliocentric_longitude,earth_heliocentric_latitude,earth_radius_vector,geocentric_longitude,geocentric_latitude,mean_elongation_moon_sun,mean_anomaly_sun,mean_anomaly_moon,argument_latitude_moon,ascending_longitude_moon,nutation_in_longitude,nutation_in_obliquity,mean_obliquity_arcseconds,true_obliquity,aberration_correction,apparent_sun_longitude,mean_sidereal_time,apparent_sidereal_time,geocentric_right_ascension,geocentric_declination,observer_local_hour_angle,equatorial_horizontal_parallax,parallax_in_right_ascension,topocentric_right_ascension,topocentric_declination,topocentric_local_hour_angle,topocentric_elevation_unrefracted,atmospheric_refraction,topocentric_elevation_corrected,topocentric_zenith,astronomers_azimuth,astronomers_azimuth_signed,topocentric_azimuth,equation_of_time,surface_incidence,sunrise_s,transit_s,sunset_s,sunrise_hour_angle,sunset_hour_angle,sun_transit_altitude").ok()?;
+    for (i, &(time, site)) in cases.iter().enumerate() {
+        let utc = time.utc();
+        let date = utc.date;
+        let midnight = utc.unix_seconds()?.checked_sub(utc.seconds_in_day()? as i64)?;
+        let position = SolarPosition::compute_with_delta_t(time, DELTA_T, site).ok()?;
+        let incidence = position.surface_incidence(surface).ok()?;
+        let day = SolarDay::compute_with_delta_t(time, DELTA_T, site).ok()?;
+        write!(out, "{i},{},{},{},{},{},{},{},{}", date.year, date.month, date.day,
+            utc.hour, utc.minute, utc.second, site.latitude(), site.longitude()).ok()?;
+        for value in [
+            position.julian_day,
+            position.julian_ephemeris_day,
+            position.julian_century,
+            position.julian_ephemeris_century,
+            position.julian_ephemeris_millennium,
+            position.earth_heliocentric_longitude,
+            position.earth_heliocentric_latitude,
+            position.earth_radius_vector,
+            position.geocentric_longitude,
+            position.geocentric_latitude,
+            position.mean_elongation_moon_sun,
+            position.mean_anomaly_sun,
+            position.mean_anomaly_moon,
+            position.argument_latitude_moon,
+            position.ascending_longitude_moon,
+            position.nutation_in_longitude,
+            position.nutation_in_obliquity,
+            position.mean_obliquity_arcseconds,
+            position.true_obliquity,
+            position.aberration_correction,
+            position.apparent_sun_longitude,
+            position.mean_sidereal_time,
+            position.apparent_sidereal_time,
+            position.geocentric_right_ascension,
+            position.geocentric_declination,
+            position.observer_local_hour_angle,
+            position.equatorial_horizontal_parallax,
+            position.parallax_in_right_ascension,
+            position.topocentric_right_ascension,
+            position.topocentric_declination,
+            position.topocentric_local_hour_angle,
+            position.topocentric_elevation_unrefracted,
+            position.atmospheric_refraction,
+            position.topocentric_elevation_corrected,
+            position.topocentric_zenith,
+            position.astronomers_azimuth,
+            position.astronomers_azimuth_signed,
+            position.topocentric_azimuth,
+            position.equation_of_time,
+            incidence,
+        ] {
+            write!(out, ",{}", value.get()).ok()?;
+        }
+        let rise = seconds(day.sunrise?, midnight)?;
+        let transit = seconds(day.transit, midnight)?;
+        let set = seconds(day.sunset?, midnight)?;
+        writeln!(out, ",{rise},{transit},{set},{},{},{}", day.sunrise_hour_angle?.get(),
+            day.sunset_hour_angle?.get(), day.sun_transit_altitude.get()).ok()?;
+    }
+    out.flush().ok()
+}
+
+#[unconfined]
+fn run() -> Option<()> {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let mode = args.next_bytes();
+    if let Some(flag) = mode {
+        if flag == b"--sweep" {
+            return sweep::run();
+        }
+    }
+    let mut cases = Vec::new();
+    cases.try_reserve_exact(CASES as usize).ok()?;
+    for i in 0..CASES {
+        cases.push_within_capacity(input(i)?).ok()?;
+    }
+    let surface = Surface::try_new(30.0, -10.0).ok()?;
+    if let Some(flag) = mode {
+        if flag == b"--csv" {
+            return export(&cases, surface);
+        }
+        if flag != b"--bench" {
+            return None;
+        }
+    }
+    let za = measure(&cases, surface, false)?;
+    let all = measure(&cases, surface, true)?;
+    writeln!(io::stdout(), "SPA_ZA {za:.2} ns/call\nSPA_ALL {all:.2} ns/call").ok()
+}
+
+#[unconfined]
+fn main() {
+    if run().is_none() {
+        let _ = writeln!(io::stderr(), "benchmark failed");
+        std::process::exit(1);
+    }
+}

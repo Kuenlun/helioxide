@@ -8,6 +8,8 @@
 
 Helioxide computes solar position, surface incidence and daily solar events in safe Rust. It implements Reda and Andreas, *Solar Position Algorithm for Solar Radiation Applications* (NREL/TP-560-34302, revised January 2008). The report gives an angular uncertainty of ±0.0003° for years −2000 to 6000.
 
+The [native Rattle implementation](rattle/README.md) provides the same solar calculations, a standalone example and checked contracts for x86-64 Linux. Run `./rattle/helioxide check` to install its toolchain and verify both programs.
+
 ## Quick start
 
 Add `helioxide` and `jiff` to your dependencies. The example uses the site and instant from appendix A.5 in Golden, Colorado.

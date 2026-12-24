@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+//! Cross-check each supported day against a new ephemeris evaluated at each event.
+
+use helioxide::{Date, DateTime, Observer, SolarDay, SolarPosition, SpaDateTime, TimeZone, ZonedDateTime};
+use helioxide::solar_time::{HORIZON, SPA_UNCERTAINTY_DEGREES, sun_altitude_at_event};
+use helioxide::ephemeris::EQUATION_LIMIT_MINUTES;
+use helioxide::time::{MAX_SPA_YEAR, MIN_SPA_YEAR};
+use core::ops::Sub;
+use std::io::{self, Write};
+
+fn sample(event: ZonedDateTime, site: Observer, delta_t: f64) -> Option<(f64, f64)> {
+    let time = SpaDateTime::from_unix(event.unix_seconds, event.local.nanosecond, TimeZone::Fixed(0)).ok()?;
+    let position = SolarPosition::compute_with_delta_t(time, delta_t, site).ok()?;
+    let altitude = sun_altitude_at_event(
+        site.latitude(), position.geocentric_declination.get(), position.observer_local_hour_angle.get(),
+    );
+    let hour = helioxide::ephemeris::signed_angle(position.observer_local_hour_angle.get());
+    Some((altitude, hour))
+}
+
+fn check(day: i64) -> Option<(f64, f64, f64)> {
+    let date = Date::from_day_number(day)?;
+    let noon = DateTime { date, hour: 12, minute: 0, second: 0, nanosecond: 0 };
+    let time = SpaDateTime::new(noon).ok()?;
+    let delta_t = time.delta_t_seconds().ok()?.get();
+    let latitude = f64::rounded_from(day.rem_euclid(121)).sub(60.0);
+    let site = Observer::try_at_sea_level_isa(latitude, 0.0).ok()?;
+    let sun = SolarPosition::compute_with_delta_t(time, delta_t, site).ok()?;
+    let events = SolarDay::compute_with_delta_t(time, delta_t, site).ok()?;
+    let rise = events.sunrise?;
+    let set = events.sunset?;
+    if !(rise.unix_seconds < events.transit.unix_seconds && events.transit.unix_seconds < set.unix_seconds)
+        || !events.transit.local.date.same(date) {
+        return None;
+    }
+    let (a, morning) = sample(rise, site, delta_t)?;
+    let (b, evening) = sample(set, site, delta_t)?;
+    let (_, transit) = sample(events.transit, site, delta_t)?;
+    if !(morning < 0.0 && evening > 0.0) {
+        return None;
+    }
+    let horizon_error = a.sub(HORIZON).abs().max(b.sub(HORIZON).abs());
+    Some((horizon_error, transit.abs(), sun.equation_of_time.get().abs()))
+}
+
+#[unconfined]
+pub fn run() -> Option<()> {
+    let first = Date { year: MIN_SPA_YEAR, month: 1, day: 1 }.day_number()?;
+    let last = Date { year: MAX_SPA_YEAR, month: 12, day: 31 }.day_number()?;
+    let end = last.checked_add(1)?;
+    let mut horizon = 0.0_f64;
+    let mut transit = 0.0_f64;
+    let mut equation = 0.0_f64;
+    for day in first..end {
+        let Some((height, angle, minutes)) = check(day) else {
+            writeln!(io::stderr(), "Invalid events at Julian day number {day}").ok()?;
+            return None;
+        };
+        if !(height <= SPA_UNCERTAINTY_DEGREES && angle <= SPA_UNCERTAINTY_DEGREES && minutes <= EQUATION_LIMIT_MINUTES) {
+            writeln!(io::stderr(), "JDN {day} horizon={height}° transit={angle}° equation={minutes} min").ok()?;
+            return None;
+        }
+        horizon = horizon.max(height);
+        transit = transit.max(angle);
+        equation = equation.max(minutes);
+    }
+    let count = end.checked_sub(first)?;
+    writeln!(io::stdout(), "{count} days, max residuals {horizon}° at horizon, {transit}° at transit, max |E| {equation} min").ok()
+}
