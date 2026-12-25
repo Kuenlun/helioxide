@@ -2,6 +2,10 @@ name: Rattle
 
 on:
   pull_request:
+    paths-ignore:
+      - '*.md'
+      - 'rattle/README.md'
+      - 'rattle/NUMERICS.md'
   push:
     branches: [58-rattle]
     tags: ['rattle-v*']
@@ -23,3 +27,6 @@ jobs:
           persist-credentials: false
       - name: Verify native programs, numerical bounds, event residuals and the release archive
         run: ./rattle/helioxide package
+      - name: Check Rattle positions and civil-day events against Rust
+        shell: bash
+        run: ./rattle/bazel-bin/bench/spa --csv | cargo bench --locked --bench spa -- --check-rattle

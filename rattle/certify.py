@@ -15,12 +15,29 @@ from pathlib import Path
 if not __debug__:
     raise SystemExit("The certificate requires Python assertions")
 
-root = Path(__file__).parent
+root = Path(__file__).resolve().parent
+TOKEN = re.compile(r'r(#+)".*?"\1|"(?:\\.|[^"\\])*"|//[^\n]*|/\*', re.S)
+BLOCK = re.compile(r"/\*|\*/")
 
 
 def source(path):
-    # Parse and fingerprint the same code, ignoring line comments in both.
-    return re.sub(r"//[^\n]*", "", (root / path).read_text(encoding="utf-8"))
+    # Keep quoted text intact while removing line and nested block comments.
+    code = (root / path).read_text(encoding="utf-8")
+    parts, start = [], 0
+    while token := TOKEN.search(code, start):
+        parts.append(code[start:token.start()])
+        start = token.end()
+        if not token[0].startswith("/"):
+            parts.append(token[0])
+            continue
+        parts.append(" ")
+        depth = int(token[0] == "/*")
+        while depth:
+            marker = BLOCK.search(code, start)
+            assert marker, f"Unterminated comment in {path}"
+            depth += 1 if marker[0] == "/*" else -1
+            start = marker.end()
+    return "".join(parts) + code[start:]
 
 
 # The compiler also accepts Rust crates, unsafe blocks and non-total functions.
@@ -112,6 +129,7 @@ class Bound:
         return Bound(size, self.peak * other.peak - size).rounded()
 
     def divided(self, exact):
+        assert exact > 0 and binary(exact) == exact
         return Bound(Q(self.size) / exact, self.error / exact).rounded()
 
     def ratio(self, denominator, minimum):
@@ -128,6 +146,11 @@ def literal(x):
 
 def decimal(contents, name):
     return Q(re.search(rf"const {name}: f64 = (.*?);", contents)[1])
+
+
+def literals(contents, function):
+    body = re.search(rf"\bfn {function}\(.*?\{{(.*?)\n\}}", contents, re.S)[1]
+    return list(map(Q, re.findall(r"-?\d+\.\d+", body)))
 
 
 def constant(contents, name):
@@ -486,8 +509,7 @@ ARCSECONDS = constant(sky, "ARCSECONDS_PER_DEGREE")
 
 
 def tilt_coefficients():
-    formula = re.search(r"fn mean_obliquity_of_ecliptic_arcseconds.*?\{(.*?)\n\}", sky, re.S)[1]
-    divisor, *coefficients = map(Q, re.findall(r"-?\d+\.\d+", formula))
+    divisor, *coefficients = literals(sky, "mean_obliquity_of_ecliptic_arcseconds")
     assert divisor == 10 and len(coefficients) == 11
     return list(reversed(coefficients))
 
@@ -526,8 +548,9 @@ jc = days.divided(CENTURY)
 sidereal_divisor = constant(sky, "SIDEREAL_CUBIC_DIVISOR")
 quadratic = literal(decimal(sky, "SIDEREAL_QUADRATIC"))
 sidereal_drift = literal(decimal(sky, "SIDEREAL_DRIFT"))
-cubic = literal(1 / sidereal_divisor) * jc + quadratic
-sidereal_at_j2000 = Q("280.46061837")
+numerator, sidereal_at_j2000 = literals(sky, "sidereal_rotation")
+assert numerator == -1
+cubic = literal(numerator / sidereal_divisor) * jc + quadratic
 polynomial = jc * jc * cubic + literal(sidereal_at_j2000)
 rotation = Bound(TURN) * phase + polynomial
 mean = wrap(sidereal_drift * days + rotation)
@@ -538,19 +561,9 @@ check("local hour angle from UTC (circular deg)", hour.error, "3.8e-9")
 
 def equation_of_time():
     # Treat a day as a circle so the choice of a neighboring turn is immaterial.
-    coefficients = list(
-        map(
-            literal,
-            [
-                Q("280.4664567"),
-                Q("360007.6982779"),
-                Q("0.03032028"),
-                Q(1, 49931),
-                Q(-1, 15300),
-                Q(-1, 2000000),
-            ],
-        )
-    )
+    n5, d5, n4, d4, n3, d3, c2, c1, c0 = literals(sky, "sun_mean_longitude")
+    assert all(binary(x) == x for x in (n5, d5, n4, d4, n3, d3))
+    coefficients = list(map(literal, [c0, c1, c2, n3 / d3, n4 / d4, n5 / d5]))
     longitude = wrap(horner(time, coefficients))
     correction = psi * cos_eps + literal(decimal(sky, "MEAN_LONGITUDE_CORRECTION"))
     minutes = (longitude + ra + correction) * Bound(constant(sky, "MINUTES_PER_DEGREE"))
@@ -670,10 +683,11 @@ def refraction(altitude, gain_max):
     assert product_error >= 1 - (1 - u) ** 3 / (1 + u)
     gain = Bound(gain_max, gain_max * product_error + tiny * (2 * TEMPERATURE_GAIN + 1))
 
-    # Above the cut, e + 10.3/(e+5.11) increases with e. Use cotangent, which
+    # Above the cut, e + a/(e+b) increases with e. Use cotangent, which
     # remains continuous as the adjusted elevation crosses ninety degrees.
     cut = min(CUT, binary(CUT))
-    a, b = Q("10.3"), Q("5.11")
+    zero, a, b, amplitude, minutes = literals(site, "atmospheric_refraction")
+    assert zero == 0 and minutes == 60 and a > 0
     assert cut + b > 0 and (cut + b) ** 2 > a
     adjusted = altitude + literal(a).ratio(altitude + literal(b), cut + b)
     phase = adjusted * TO_RADIANS
@@ -685,12 +699,12 @@ def refraction(altitude, gain_max):
     # No binary64 argument in this interval is a pole. Bound |tan| away
     # from underflow and overflow before applying relative roundoff.
     pole = min(min(PI) / 2 - half_pi, half_pi + spacing(half_pi) - max(PI) / 2)
-    assert pole > 0 and Q(2) ** -1022 < sine_floor and 60 * max(PI) / (2 * pole) < 2**1023
+    assert pole > 0 and Q(2) ** -1022 < sine_floor and minutes * max(PI) / (2 * pole) < 2**1023
     relative = (1 + Q(1, 2**56)) * (1 + u) ** 2 - 1
     assert relative >= 1 - (1 - Q(1, 2**56)) * (1 - u) ** 2
-    reciprocal_error = relative / (1 - relative) / (60 * sine_floor)
-    cot = Bound(1 / (60 * sine_floor), reciprocal_error + phase.error / (60 * sine_floor**2))
-    return gain * literal(Q("1.02")) * cot
+    reciprocal_error = relative / (1 - relative) / (minutes * sine_floor)
+    cot = Bound(1 / (minutes * sine_floor), reciprocal_error + phase.error / (minutes * sine_floor**2))
+    return gain * literal(amplitude) * cot
 
 
 # Below the cut the correction is exactly zero, also covered by these bounds.

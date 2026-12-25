@@ -9,6 +9,8 @@
     reason = "Only the library derives errors with thiserror."
 )]
 
+mod parity;
+
 use helioxide::{Observer, SolarDay, SolarPosition, SpaDateTime, SpaTimeError, Surface};
 use jiff::{civil::date, tz::TimeZone};
 use std::hint::black_box;
@@ -72,11 +74,15 @@ fn measure<T>(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Cargo also invokes custom harnesses during all-target tests.
-    if !std::env::args_os().any(|arg| arg == "--bench") {
+    let check_rattle = std::env::args_os().any(|arg| arg == "--check-rattle");
+    if !check_rattle && !std::env::args_os().any(|arg| arg == "--bench") {
         return Ok(());
     }
     let cases = inputs()?;
     let surface = Surface::try_new(30.0, -10.0)?;
+    if check_rattle {
+        return parity::check(&cases, surface);
+    }
     let position =
         |time: &SpaDateTime, site| SolarPosition::compute_with_delta_t(time, DELTA_T, site);
     let za = measure(&cases, 8, position)?;
