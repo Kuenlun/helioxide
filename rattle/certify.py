@@ -154,7 +154,9 @@ def decimal(contents, name):
 
 
 def literals(contents, function):
-    body = re.search(rf"\bfn {function}\(.*?\{{(.*?)\n\}}", contents, re.S)[1]
+    # After contract clauses the opening brace aligns with the declaration.
+    signature = rf"^([ \t]*)(?:pub )?fn {function}\(.*?\) -> f64"
+    body = re.search(signature + r"(?: |.*?^\1)\{\n(.*?)^\1\}", contents, re.M | re.S)[2]
     return list(map(Q, re.findall(r"-?\d+\.\d+", body)))
 
 
