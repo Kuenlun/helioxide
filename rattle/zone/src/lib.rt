@@ -52,6 +52,21 @@ fn on_date(utc: i64, shift: i64, midnight: i64) -> bool
 }
 
 #[derive(Drop)]
+struct TimeType<'a> {
+    seconds: i32,
+    dst: bool,
+    name: &'a [u8],
+    ghost bounded: { (types.MIN_OFFSET ≤ℤ seconds) × (seconds ≤ℤ types.MAX_OFFSET) },
+}
+
+impl TimeType<'_> {
+    fn at(self, start: i64) -> Period {
+        // A placeholder still delimits the next defined period.
+        Period { start, seconds: self.seconds, defined: self.name != b"-00" }
+    }
+}
+
+#[derive(Drop)]
 struct Period {
     start: i64,
     seconds: i32,
@@ -189,6 +204,17 @@ impl Table<'_> {
         for index in 0..records.len() {
             self.record(index)?;
         }
+        if !self.rest.is_empty() {
+            // RFC 9636 §3.3 requires the rule and the last transition to
+            // describe the same time type at the handoff.
+            let (_, rule) = posix::period(self.rest, previous.unwrap_or(0), self.version >= b'3')?;
+            if let Some(&last) = self.kinds.last() {
+                let expected = self.record(last as usize)?;
+                if rule.seconds != expected.seconds || rule.dst != expected.dst || rule.name != expected.name {
+                    return None;
+                }
+            }
+        }
         Some(self)
     }
 
@@ -203,9 +229,8 @@ impl Table<'_> {
         // footer, only a table with no transitions specifies a fixed offset.
         if upper == self.kinds.len() {
             if !self.rest.is_empty() {
-                let mut period = posix::period(self.rest, unix_seconds, self.version >= b'3')?;
-                period.start = period.start.max(start);
-                return Some(period);
+                let (since, rule) = posix::period(self.rest, unix_seconds, self.version >= b'3')?;
+                return Some(rule.at(since.max(start)));
             }
             if !self.kinds.is_empty() {
                 return None;
@@ -213,29 +238,19 @@ impl Table<'_> {
         }
         // Type zero applies before the first transition.
         let kind = if upper == 0 { 0 } else { *self.kinds.get(upper - 1)? };
-        let (seconds, defined) = self.record(kind as usize)?;
-        Some(Period { start, seconds, defined })
+        Some(self.record(kind as usize)?.at(start))
     }
 
-    fn record(self, kind: usize) -> Option<(i32, bool)>
-        ensures {
-            (r : _) → result ≡ Some r → (types.MIN_OFFSET ≤ℤ r.0) × (r.0 ≤ℤ types.MAX_OFFSET)
-        }
-    {
+    fn record(&self, kind: usize) -> Option<TimeType<'_>> {
         let (records, _) = self.records.as_chunks::<TYPE_BYTES>();
         let &[a, b, c, d, dst, name] = records.get(kind)?;
-        let designation = self.names.get(name as usize..)?;
-        if dst > 1 || designation.is_empty() {
-            return None;
-        }
-        // Retain the boundary of an unspecified period so the next local
-        // date can still start at its first defined second.
-        let defined = !designation.starts_with(b"-00\0");
         let seconds = i32::from_be_bytes([a, b, c, d]);
-        if seconds < MIN_OFFSET || seconds > MAX_OFFSET {
+        if seconds < MIN_OFFSET || seconds > MAX_OFFSET || dst > 1 {
             return None;
         }
-        Some((seconds, defined))
+        let tail = self.names.get(name as usize..)?;
+        let length = tail.iter().position(|byte| *byte == 0)?;
+        Some(TimeType { seconds, dst: dst == 1, name: tail.get(..length)? })
     }
 }
 

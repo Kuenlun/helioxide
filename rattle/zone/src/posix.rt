@@ -3,7 +3,7 @@
 
 //! Recurring civil-time rules in the TZif footer (POSIX TZ, RFC 9636 §3.3).
 
-use super::{Period, DAY};
+use super::{TimeType, DAY};
 
 const HOUR: i32 = 3600;
 const MAX_HOURS: u16 = 24;
@@ -16,15 +16,15 @@ const CYCLE_DAYS: u64 = 146_097;
 const CYCLE_SECONDS: i64 = CYCLE_DAYS as i64 * DAY;
 const JANUARY_2001: i64 = 978_307_200;
 
-pub(super) fn period(bytes: &[u8], unix_seconds: i64, extended: bool) -> Option<Period> {
+pub(super) fn period(bytes: &[u8], unix_seconds: i64, extended: bool) -> Option<(i64, TimeType<'_>)> {
     let mut tz = Cursor(bytes);
-    tz.name()?;
+    let standard_name = tz.name()?;
     // POSIX offsets are added to wall time to obtain UTC.
     let standard = -tz.clock(MAX_HOURS)?;
     if tz.0.is_empty() {
-        return Some(Period { seconds: standard, start: i64::MIN, defined: true });
+        return Some((i64::MIN, TimeType { seconds: standard, dst: false, name: standard_name }));
     }
-    tz.name()?;
+    let summer_name = tz.name()?;
     let summer = if tz.0.starts_with(b",") {
         standard + HOUR
     } else {
@@ -37,15 +37,18 @@ pub(super) fn period(bytes: &[u8], unix_seconds: i64, extended: bool) -> Option<
     }
     let start = enter.age(unix_seconds, standard);
     let end = leave.age(unix_seconds, summer);
-    let (age, seconds) = if start <= end { (start, summer) } else { (end, standard) };
-    let start = unix_seconds.saturating_sub(age);
-    Some(Period { start, seconds, defined: true })
+    let (age, kind) = if start <= end {
+        (start, TimeType { seconds: summer, dst: true, name: summer_name })
+    } else {
+        (end, TimeType { seconds: standard, dst: false, name: standard_name })
+    };
+    Some((unix_seconds.saturating_sub(age), kind))
 }
 
 #[derive(Drop)]
 struct Cursor<'a>(&'a [u8]);
 
-impl Cursor<'_> {
+impl<'a> Cursor<'a> {
     fn eat(&mut self, prefix: &[u8]) -> bool {
         if let Some(tail) = self.0.strip_prefix(prefix) {
             self.0 = tail;
@@ -55,7 +58,7 @@ impl Cursor<'_> {
         }
     }
 
-    fn name(&mut self) -> Option<()> {
+    fn name(&mut self) -> Option<&'a [u8]> {
         let quoted = self.eat(b"<");
         let length = self.0.iter().position(|byte| {
             !byte.is_ascii_alphabetic()
@@ -63,10 +66,10 @@ impl Cursor<'_> {
         })?;
         let (name, tail) = self.0.split_at_checked(length)?;
         self.0 = tail;
-        if length < 3 || name == b"-00" || (quoted && !self.eat(b">")) {
+        if length < 3 || (quoted && !self.eat(b">")) {
             return None;
         }
-        Some(())
+        Some(name)
     }
 
     fn number(&mut self, min: u16, max: u16) -> Option<u16>
