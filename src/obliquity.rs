@@ -50,7 +50,7 @@ pub(crate) const fn corrected_obliquity(mean_arcseconds: f64, delta_epsilon: f64
 mod tests {
     use super::{mean_obliquity_of_ecliptic_arcseconds, true_obliquity_of_ecliptic};
     use crate::nutation::nutation_in_longitude_and_obliquity;
-    use crate::test_fixtures::{reference_jce, reference_jme};
+    use crate::test_fixtures::{assert_same_bits, reference_jce, reference_jme};
 
     #[test]
     fn true_obliquity_matches_table_a5_1() {
@@ -84,11 +84,7 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn mean_obliquity_arcseconds_at_j2000_collapses_to_constant() {
-        assert_eq!(mean_obliquity_of_ecliptic_arcseconds(0.0), 84_381.448_f64);
+        assert_same_bits(mean_obliquity_of_ecliptic_arcseconds(0.0), 84_381.448_f64);
     }
 }

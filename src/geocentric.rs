@@ -80,7 +80,7 @@ pub const fn geocentric_latitude(heliocentric_latitude: f64) -> f64 {
 mod tests {
     use super::{geocentric_latitude, geocentric_longitude};
     use crate::heliocentric::{earth_heliocentric_latitude, earth_heliocentric_longitude};
-    use crate::test_fixtures::reference_jme;
+    use crate::test_fixtures::{assert_same_bits, reference_jme};
 
     #[test]
     fn geocentric_longitude_matches_table_a5_1() {
@@ -132,13 +132,9 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn geocentric_latitude_negates_input() {
         for &b in &[-1.0_f64, -1e-6_f64, -0.0_f64, 0.0_f64, 1e-6_f64, 1.0_f64] {
-            assert_eq!(geocentric_latitude(b), -b);
+            assert_same_bits(geocentric_latitude(b), -b);
         }
     }
 }

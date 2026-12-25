@@ -153,7 +153,7 @@ impl From<ZonedDateTime> for SpaDateTime {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::test_fixtures::utc;
+    use crate::test_fixtures::{assert_same_bits, utc};
     use jiff::{Timestamp, tz::TimeZone};
 
     fn dt() -> ZonedDateTime {
@@ -161,23 +161,15 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn new_defaults_dut1_to_zero() {
-        assert_eq!(SpaDateTime::new(dt()).dut1(), 0.0_f64);
+        assert_same_bits(SpaDateTime::new(dt()).dut1(), 0.0_f64);
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn try_with_dut1_accepts_open_unit_interval() {
         for dut1 in [-0.999_f64, -0.5_f64, 0.0_f64, 0.5_f64, 0.999_f64] {
             let stored = SpaDateTime::new(dt()).try_with_dut1(dut1).unwrap().dut1();
-            assert_eq!(stored, dut1);
+            assert_same_bits(stored, dut1);
         }
     }
 
@@ -219,15 +211,11 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn with_datetime_preserves_dut1_and_swaps_instant() {
         let original = SpaDateTime::try_new(dt(), 0.25).unwrap();
         let new_instant = utc(2030, 1, 2, 3, 4, 5);
         let retargeted = original.with_datetime(new_instant.clone());
-        assert_eq!(retargeted.dut1(), 0.25_f64);
+        assert_same_bits(retargeted.dut1(), 0.25_f64);
         assert_eq!(retargeted.datetime(), &new_instant);
     }
 

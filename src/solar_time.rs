@@ -939,8 +939,8 @@ mod tests {
     };
     use crate::spa::Observer;
     use crate::test_fixtures::{
-        REFERENCE_DELTA_T_SECONDS, assert_display_errors, reference_datetime, reference_observer,
-        utc,
+        REFERENCE_DELTA_T_SECONDS, assert_display_errors, assert_same_bits, reference_datetime,
+        reference_observer, utc,
     };
     use crate::{SpaDateTime, julian};
     use jiff::{
@@ -1364,15 +1364,11 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn wrap_interpolation_difference_threshold() {
         for &diff in &[
             -2.0_f64, -1.5_f64, -1e-6_f64, 0.0_f64, 1e-6_f64, 1.5_f64, 2.0_f64,
         ] {
-            assert_eq!(wrap_interpolation_difference(diff), diff);
+            assert_same_bits(wrap_interpolation_difference(diff), diff);
         }
         assert!((wrap_interpolation_difference(-359.0) - 1.0).abs() < 1e-12_f64);
         assert!((wrap_interpolation_difference(361.0) - 1.0).abs() < 1e-12_f64);

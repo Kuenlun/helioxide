@@ -18,13 +18,9 @@ fn closed_output_pipe_returns_an_error() -> std::io::Result<()> {
     let output = Command::new(env!("CARGO_BIN_EXE_helioxide"))
         .stdout(writer)
         .output()?;
-    assert_eq!(
-        output.status.code(),
-        Some(EXIT_FAILURE),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(!output.stderr.is_empty());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(EXIT_FAILURE), "{diagnostic}");
+    assert!(diagnostic.starts_with("Error: "), "{diagnostic}");
     Ok(())
 }
 

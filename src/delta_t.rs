@@ -436,7 +436,7 @@ const DAILY_DELTA_T: [f64; 101] = [
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::test_fixtures::utc;
+    use crate::test_fixtures::{assert_same_bits, utc};
     use jiff::{SignedDuration, civil::date, tz::TimeZone};
 
     /// `(year_at_substitution_zero, constant_term)` for each segment.
@@ -553,13 +553,9 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn for_datetime_is_pure_composition() {
         let dt = utc(2_026, 5, 16, 12, 0, 0);
-        assert_eq!(
+        assert_same_bits(
             approximate_delta_t_seconds_for_datetime(&dt),
             approximate_delta_t_seconds(decimal_year(&dt)),
         );
@@ -642,16 +638,10 @@ mod tests {
         let pre = utc(1_900, 6, 1, 0, 0, 0);
         let post = utc(2_030, 1, 1, 0, 0, 0);
         for dt in [pre, post] {
-            #[expect(
-                clippy::float_cmp,
-                reason = "These cases require exact preservation of stored values or exact boundary results."
-            )]
-            {
-                assert_eq!(
-                    delta_t_seconds_for_datetime(&dt),
-                    approximate_delta_t_seconds_for_datetime(&dt),
-                );
-            }
+            assert_same_bits(
+                delta_t_seconds_for_datetime(&dt),
+                approximate_delta_t_seconds_for_datetime(&dt),
+            );
         }
     }
 

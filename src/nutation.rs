@@ -249,7 +249,7 @@ mod tables {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::{fundamental_arguments, nutation_in_longitude_and_obliquity};
-    use crate::test_fixtures::reference_jce;
+    use crate::test_fixtures::{assert_same_bits, reference_jce};
 
     #[test]
     fn delta_psi_matches_table_a5_1() {
@@ -264,17 +264,13 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn fundamental_arguments_at_j2000_collapse_to_constant_terms() {
         let [x0, x1, x2, x3, x4] = fundamental_arguments(0.0);
-        assert_eq!(x0, 297.850_36_f64);
-        assert_eq!(x1, 357.527_72_f64);
-        assert_eq!(x2, 134.962_98_f64);
-        assert_eq!(x3, 93.271_91_f64);
-        assert_eq!(x4, 125.044_52_f64);
+        assert_same_bits(x0, 297.850_36_f64);
+        assert_same_bits(x1, 357.527_72_f64);
+        assert_same_bits(x2, 134.962_98_f64);
+        assert_same_bits(x3, 93.271_91_f64);
+        assert_same_bits(x4, 125.044_52_f64);
     }
 
     #[test]
