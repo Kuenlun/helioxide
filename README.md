@@ -6,9 +6,23 @@
 [![Docs.rs](https://docs.rs/helioxide/badge.svg)](https://docs.rs/helioxide)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-Helioxide computes solar position, surface incidence and daily solar events in safe Rust. It implements Reda and Andreas, *Solar Position Algorithm for Solar Radiation Applications* (NREL/TP-560-34302, revised January 2008). The report gives an angular uncertainty of ±0.0003° for years −2000 to 6000.
+Helioxide computes solar position, surface incidence, sunrise, solar noon and sunset in safe Rust. The [Rattle edition](https://github.com/Kuenlun/helioxide/tree/58-rattle/rattle) provides a standalone x86-64-v3 Linux executable and [machine-checked numerical bounds](https://github.com/Kuenlun/helioxide/blob/58-rattle/rattle/NUMERICS.md).
 
-The [native Rattle implementation](rattle/README.md) provides the same solar calculations, a standalone example and checked contracts for x86-64 Linux. Run `./rattle/helioxide check` to install its toolchain and verify both programs.
+Both implement the [Solar Position Algorithm](https://midcdmz.nlr.gov/spa/) by Reda and Andreas. The authors report an angular uncertainty of ±0.0003° for years −2000 to 6000.
+
+## Performance and accuracy
+
+| Implementation | Time per full calculation | Speed vs. C |
+| --- | ---: | ---: |
+| Original SPA (C) | 17.444 µs | 1× |
+| Helioxide Rust 0.8.1 | 1.945 µs | **9.0×** |
+| [Helioxide Rattle 0.1.0-alpha.2](https://github.com/Kuenlun/helioxide/releases/tag/rattle-v0.1.0-alpha.2) | 1.840 µs | **9.5×** |
+
+Each call computes position, surface incidence and all three daily events. The C program wraps event times to 24 hours. Helioxide also resolves the date of each crossing, even when it falls on an adjacent day.
+
+The [benchmark](https://github.com/Kuenlun/helioxide/pull/113) used 4,096 prebuilt UTC inputs on one Intel Core i7-12700H performance core running Linux. Times are medians over 24 interleaved rounds.
+
+We checked daily events on **more than 2.9 million dates** in each implementation of Helioxide. On the 4,096 shared inputs, Rust and Rattle agreed on sunrise, solar noon and sunset to within **2 nanoseconds**. Actual sunrise and sunset also depend on local atmospheric conditions.
 
 ## Quick start
 
@@ -60,7 +74,7 @@ cargo install --git https://github.com/Kuenlun/lockpick --rev d611414b8676d5bf2b
 lockpick
 ```
 
-Run `cargo bench --locked --bench spa` to measure position (`SPA_ZA`) and position with incidence and daily events (`SPA_ALL`). Each result is the median of nine samples over 4,096 prebuilt UTC inputs with ΔT fixed at 67 seconds. For a comparison with the NREL C implementation, use the same inputs, a horizon refraction of 0.5667°, and equivalent native CPU and link-time optimizations.
+Run `cargo bench --locked --bench spa` to measure position (`SPA_ZA`) and the full calculation (`SPA_ALL`). Each result is the median of nine samples over 4,096 prebuilt UTC inputs with ΔT fixed at 67 seconds. The [Rattle instructions](https://github.com/Kuenlun/helioxide/tree/58-rattle/rattle#reproduce-the-measurements) show how to compare both implementations.
 
 ## License
 
