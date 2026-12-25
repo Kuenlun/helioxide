@@ -17,12 +17,8 @@
 //! - <https://maia.usno.navy.mil/information/eo-values>
 //! - <https://eclipse.gsfc.nasa.gov/SEcat5/deltatpoly.html>
 
-use crate::time::SECONDS_PER_DAY;
-use jiff::{
-    ZonedDateTime,
-    civil::{DateTime, Time},
-    tz::Offset,
-};
+use crate::julian::day_fraction;
+use jiff::{ZonedDateTime, civil::DateTime, tz::Offset};
 
 const EM_NEG500_TO_500_COEFFS: [f64; 7] = [
     10_583.6,
@@ -148,8 +144,21 @@ pub fn approximate_delta_t_seconds_for_datetime(datetime: &ZonedDateTime) -> f64
 /// approximation.
 #[must_use]
 pub fn delta_t_seconds_for_datetime(datetime: &ZonedDateTime) -> f64 {
-    observed_delta_t_seconds_for_datetime(datetime)
-        .unwrap_or_else(|| approximate_delta_t_seconds_for_datetime(datetime))
+    gregorian_delta_t(Offset::UTC.to_datetime(datetime.timestamp()))
+}
+
+fn gregorian_delta_t(utc: DateTime) -> f64 {
+    observed(utc).unwrap_or_else(|| approximate_delta_t_seconds(gregorian_decimal_year(utc)))
+}
+
+/// Solar dates include Julian leap days and skip the ten omitted labels of 1582.
+pub(crate) fn spa_delta_t(utc: DateTime) -> f64 {
+    if crate::julian::is_fully_gregorian_year(utc.year()) {
+        return gregorian_delta_t(utc);
+    }
+    let (elapsed, length) = crate::julian::year_days(utc.date());
+    let year = f64::from(utc.year()) + (elapsed + day_fraction(utc)) / length;
+    approximate_delta_t_seconds(year)
 }
 
 /// Observed `ΔT` (seconds) at the UTC instant of `datetime`.
@@ -158,7 +167,10 @@ pub fn delta_t_seconds_for_datetime(datetime: &ZonedDateTime) -> f64 {
 /// Returns [`None`] outside the observed window, without using predictions.
 #[must_use]
 pub fn observed_delta_t_seconds_for_datetime(datetime: &ZonedDateTime) -> Option<f64> {
-    let utc = Offset::UTC.to_datetime(datetime.timestamp());
+    observed(Offset::UTC.to_datetime(datetime.timestamp()))
+}
+
+fn observed(utc: DateTime) -> Option<f64> {
     let fraction = day_fraction(utc);
     let (samples, fraction) = if utc.date() >= DAILY_START {
         let days = utc.date().duration_since(DAILY_START).as_hours() / 24;
@@ -192,13 +204,12 @@ fn samples_from(series: &[f64], offset: i64) -> Option<&[f64]> {
 /// Decimal year `year + day_of_year_fraction`, honouring the Gregorian leap rule.
 #[must_use]
 pub fn decimal_year(datetime: &ZonedDateTime) -> f64 {
-    let utc = Offset::UTC.to_datetime(datetime.timestamp());
-    let elapsed = f64::from(utc.day_of_year()) - 1.0_f64 + day_fraction(utc);
-    f64::from(utc.year()) + elapsed / f64::from(utc.days_in_year())
+    gregorian_decimal_year(Offset::UTC.to_datetime(datetime.timestamp()))
 }
 
-fn day_fraction(utc: DateTime) -> f64 {
-    utc.time().duration_since(Time::MIN).as_secs_f64() / SECONDS_PER_DAY
+fn gregorian_decimal_year(utc: DateTime) -> f64 {
+    let elapsed = f64::from(utc.day_of_year()) - 1.0_f64 + day_fraction(utc);
+    f64::from(utc.year()) + elapsed / f64::from(utc.days_in_year())
 }
 
 /// Morrison-Stephenson 2004: `ΔT = -20 + 32·((y - 1820)/100)²` (seconds).
@@ -425,7 +436,7 @@ const DAILY_DELTA_T: [f64; 101] = [
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::test_fixtures::utc;
+    use crate::test_fixtures::{assert_same_bits, utc};
     use jiff::{SignedDuration, civil::date, tz::TimeZone};
 
     /// `(year_at_substitution_zero, constant_term)` for each segment.
@@ -542,13 +553,9 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn for_datetime_is_pure_composition() {
         let dt = utc(2_026, 5, 16, 12, 0, 0);
-        assert_eq!(
+        assert_same_bits(
             approximate_delta_t_seconds_for_datetime(&dt),
             approximate_delta_t_seconds(decimal_year(&dt)),
         );
@@ -631,16 +638,10 @@ mod tests {
         let pre = utc(1_900, 6, 1, 0, 0, 0);
         let post = utc(2_030, 1, 1, 0, 0, 0);
         for dt in [pre, post] {
-            #[expect(
-                clippy::float_cmp,
-                reason = "These cases require exact preservation of stored values or exact boundary results."
-            )]
-            {
-                assert_eq!(
-                    delta_t_seconds_for_datetime(&dt),
-                    approximate_delta_t_seconds_for_datetime(&dt),
-                );
-            }
+            assert_same_bits(
+                delta_t_seconds_for_datetime(&dt),
+                approximate_delta_t_seconds_for_datetime(&dt),
+            );
         }
     }
 
@@ -650,6 +651,41 @@ mod tests {
         assert_eq!(OBSERVED_DELTA_T.len(), 644);
         assert_eq!(OBSERVED_BASE_YEAR, 1_973_i32);
         assert_eq!(OBSERVED_BASE_MONTH, 2_i32);
+    }
+
+    #[test]
+    fn both_solar_pipelines_count_the_days_of_the_spa_year() {
+        use crate::{Observer, SolarDay, SolarPosition, SpaDateTime};
+
+        let site = Observer::try_new(0.0, 0.0, 0.0, 1010.0, 10.0).unwrap();
+        for (year, month, day, elapsed, length) in [
+            (1500, 3, 1, 60.5_f64, 366.0_f64),
+            (1582, 10, 4, 276.5_f64, 355.0_f64),
+            (1582, 10, 15, 277.5_f64, 355.0_f64),
+        ] {
+            let instant = SpaDateTime::new(utc(year, month, day, 12, 0, 0));
+            let delta_t = approximate_delta_t_seconds(f64::from(year) + elapsed / length);
+            assert_eq!(
+                SolarPosition::compute(&instant, site).unwrap(),
+                SolarPosition::compute_with_delta_t(&instant, delta_t, site).unwrap()
+            );
+            assert_eq!(
+                SolarDay::compute(&instant, site).unwrap(),
+                SolarDay::compute_with_delta_t(&instant, delta_t, site).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn adjacent_instants_at_the_reform_share_the_rounded_delta_t() {
+        let last = date(1582, 10, 4).at(23, 59, 59, 999_999_999);
+        let first = date(1582, 10, 15).at(0, 0, 0, 0);
+        assert_eq!(spa_delta_t(last).to_bits(), spa_delta_t(first).to_bits());
+        let gregorian = utc(1582, 10, 15, 0, 0, 0);
+        assert_eq!(
+            decimal_year(&gregorian).to_bits(),
+            (1582.0_f64 + 287.0_f64 / 365.0_f64).to_bits()
+        );
     }
 
     #[test]

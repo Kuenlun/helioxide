@@ -4,6 +4,7 @@
 
 //! Truncation and angle normalization.
 
+pub(crate) const ARCSECONDS_PER_DEGREE: f64 = 3600.0;
 pub(crate) const FULL_REVOLUTION_DEGREES: f64 = 360.0;
 
 /// `INT` of the NREL SPA paper: truncate towards zero.
@@ -27,11 +28,17 @@ pub const fn limit_degrees(degrees: f64) -> f64 {
     // general remainder for large arguments outside the SPA calendar.
     const EXACT_INTEGER_LIMIT: f64 = 1.0 / f64::EPSILON;
     let remainder = if degrees.abs() <= EXACT_INTEGER_LIMIT {
-        degrees - (degrees / FULL_REVOLUTION_DEGREES).trunc() * FULL_REVOLUTION_DEGREES
+        let turns = (degrees * FULL_REVOLUTION_DEGREES.recip()).floor();
+        degrees - turns * FULL_REVOLUTION_DEGREES
     } else {
         degrees % FULL_REVOLUTION_DEGREES
     };
-    positive_remainder(remainder, FULL_REVOLUTION_DEGREES)
+    // Subtracting the previous turn can round a tiny negative input to 360°.
+    if remainder >= FULL_REVOLUTION_DEGREES {
+        0.0
+    } else {
+        positive_remainder(remainder, FULL_REVOLUTION_DEGREES)
+    }
 }
 
 /// Wrap into `[0, period)` for a positive finite period, preserving non-finite inputs as NaN.
@@ -54,42 +61,31 @@ const fn positive_remainder(remainder: f64, period: f64) -> f64 {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::test_fixtures::assert_same_bits;
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn int_truncates_towards_zero() {
-        assert_eq!(int(8.7), 8.0_f64);
-        assert_eq!(int(8.2), 8.0_f64);
-        assert_eq!(int(-8.7), -8.0_f64);
-        assert_eq!(int(-8.2), -8.0_f64);
-        assert_eq!(int(0.0), 0.0_f64);
+        assert_same_bits(int(8.7), 8.0_f64);
+        assert_same_bits(int(8.2), 8.0_f64);
+        assert_same_bits(int(-8.7), -8.0_f64);
+        assert_same_bits(int(-8.2), -8.0_f64);
+        assert_same_bits(int(0.0), 0.0_f64);
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn limit_degrees_inside_range_is_identity() {
-        assert_eq!(limit_degrees(0.0), 0.0_f64);
-        assert_eq!(limit_degrees(45.0), 45.0_f64);
-        assert_eq!(limit_degrees(360.0), 0.0_f64);
+        assert_same_bits(limit_degrees(0.0), 0.0_f64);
+        assert_same_bits(limit_degrees(45.0), 45.0_f64);
+        assert_same_bits(limit_degrees(360.0), 0.0_f64);
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn limit_degrees_wraps() {
-        assert_eq!(limit_degrees(370.0), 10.0_f64);
-        assert_eq!(limit_degrees(720.0), 0.0_f64);
-        assert_eq!(limit_degrees(-30.0), 330.0_f64);
-        assert_eq!(limit_degrees(-720.0), 0.0_f64);
-        assert_eq!(limit_degrees(-721.0), 359.0_f64);
+        assert_same_bits(limit_degrees(370.0), 10.0_f64);
+        assert_same_bits(limit_degrees(720.0), 0.0_f64);
+        assert_same_bits(limit_degrees(-30.0), 330.0_f64);
+        assert_same_bits(limit_degrees(-720.0), 0.0_f64);
+        assert_same_bits(limit_degrees(-721.0), 359.0_f64);
     }
 
     #[test]
@@ -106,16 +102,12 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "Rounding at the excluded upper endpoint must produce exact zero."
-    )]
     fn negative_roundoff_cannot_reach_the_excluded_full_revolution() {
         for angle in [-1e-16_f64, -f64::MIN_POSITIVE, -f64::from_bits(1)] {
-            assert_eq!(limit_degrees(angle), 0.0_f64);
+            assert_same_bits(limit_degrees(angle), 0.0_f64);
         }
         let below_full_revolution = 360.0_f64.next_down();
-        assert_eq!(limit_degrees(below_full_revolution), below_full_revolution);
+        assert_same_bits(limit_degrees(below_full_revolution), below_full_revolution);
         for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert!(limit_degrees(invalid).is_nan());
         }

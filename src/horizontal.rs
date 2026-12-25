@@ -16,13 +16,65 @@ pub const REFERENCE_TEMPERATURE_KELVIN: f64 = 283.0;
 /// `273` of equation 42's `273 + T` (the paper drops the `0.15` of strict IAU).
 pub const KELVIN_OFFSET_FROM_CELSIUS: f64 = 273.0;
 
-/// Solar disk radius used with the horizon refraction in appendix A.2.
-const SUN_RADIUS_DEGREES: f64 = 0.266_67;
-/// Typical atmospheric refraction at sunrise and sunset in appendix A.2.
-const HORIZON_REFRACTION_DEGREES: f64 = 0.5667;
-/// Unrounded upper-limb horizon, shared by refraction and daily events.
-pub(crate) const HORIZON_CUTOFF_ELEVATION_DEGREES: f64 =
-    -(SUN_RADIUS_DEGREES + HORIZON_REFRACTION_DEGREES);
+/// Round the decimal sum -(0.26667° + 0.5667°) once. Adding the binary64
+/// components would exclude the first elevation that receives refraction.
+pub(crate) const HORIZON_CUTOFF_ELEVATION_DEGREES: f64 = -0.833_37;
+
+/// A unit direction in the frame of the local vertical or a surface normal.
+/// The transverse components retain small separations even when the dot
+/// product rounds to ±1.
+#[derive(Clone, Copy)]
+pub(crate) struct Projection {
+    along: f64,
+    meridian: f64,
+    west: f64,
+}
+
+impl Projection {
+    #[inline]
+    pub(crate) fn rotate(
+        (axis_height, axis_radius): (f64, f64),
+        (height, radius): (f64, f64),
+        angle: f64,
+    ) -> Self {
+        let (sine, cosine) = angle.to_radians().sin_cos();
+        let forward = radius * cosine;
+        Self {
+            along: forward.mul_add(axis_radius, height * axis_height),
+            meridian: forward.mul_add(axis_height, -(height * axis_radius)),
+            west: radius * sine,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn horizontal(latitude: f64, declination: f64, hour_angle: f64) -> Self {
+        Self::rotate(
+            latitude.to_radians().sin_cos(),
+            declination.to_radians().sin_cos(),
+            hour_angle,
+        )
+    }
+
+    #[inline]
+    fn transverse(self) -> f64 {
+        self.meridian.hypot(self.west)
+    }
+
+    #[inline]
+    pub(crate) fn elevation(self) -> f64 {
+        self.along.atan2(self.transverse()).to_degrees()
+    }
+
+    #[inline]
+    pub(crate) fn incidence(self) -> f64 {
+        self.transverse().atan2(self.along).to_degrees()
+    }
+
+    #[inline]
+    pub(crate) fn azimuth(self) -> f64 {
+        limit_degrees(self.west.atan2(self.meridian).to_degrees())
+    }
+}
 
 /// `e₀ = arcsin(sin φ · sin δ' + cos φ · cos δ' · cos H')` (degrees,
 /// in `[-90°, 90°]`). Equation 41.
@@ -33,15 +85,12 @@ pub fn topocentric_elevation_without_refraction(
     topocentric_declination: f64,
     topocentric_local_hour_angle: f64,
 ) -> f64 {
-    let (sin_phi, cos_phi) = observer_latitude.to_radians().sin_cos();
-    let (sin_delta_prime, cos_delta_prime) = topocentric_declination.to_radians().sin_cos();
-    let cos_h_prime = topocentric_local_hour_angle.to_radians().cos();
-
-    (cos_phi * cos_delta_prime)
-        .mul_add(cos_h_prime, sin_phi * sin_delta_prime)
-        .clamp(-1.0, 1.0)
-        .asin()
-        .to_degrees()
+    Projection::horizontal(
+        observer_latitude,
+        topocentric_declination,
+        topocentric_local_hour_angle,
+    )
+    .elevation()
 }
 
 /// `Δe = (P/1010) · (283/(273+T)) · 1.02 / (60 · tan(e₀ + 10.3/(e₀+5.11)))`
@@ -91,12 +140,12 @@ pub fn astronomers_azimuth(
     observer_latitude: f64,
     topocentric_declination: f64,
 ) -> f64 {
-    let (sin_h_prime, cos_h_prime) = topocentric_local_hour_angle.to_radians().sin_cos();
-    let (sin_phi, cos_phi) = observer_latitude.to_radians().sin_cos();
-    let tan_delta_prime = topocentric_declination.to_radians().tan();
-
-    let denominator = cos_h_prime.mul_add(sin_phi, -(tan_delta_prime * cos_phi));
-    limit_degrees(sin_h_prime.atan2(denominator).to_degrees())
+    Projection::horizontal(
+        observer_latitude,
+        topocentric_declination,
+        topocentric_local_hour_angle,
+    )
+    .azimuth()
 }
 
 /// `Φ = Γ + 180°` (degrees, wrapped, measured eastward from north).
@@ -123,14 +172,15 @@ pub const fn astronomers_azimuth_signed(astronomers_azimuth_zero_360: f64) -> f6
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::{
-        HORIZON_CUTOFF_ELEVATION_DEGREES, REFERENCE_TEMPERATURE_KELVIN,
-        STANDARD_PRESSURE_MILLIBARS, astronomers_azimuth, astronomers_azimuth_signed,
-        atmospheric_refraction, topocentric_azimuth_angle, topocentric_elevation_corrected,
-        topocentric_elevation_without_refraction, topocentric_zenith_angle,
+        REFERENCE_TEMPERATURE_KELVIN, STANDARD_PRESSURE_MILLIBARS, astronomers_azimuth,
+        astronomers_azimuth_signed, atmospheric_refraction, topocentric_azimuth_angle,
+        topocentric_elevation_corrected, topocentric_elevation_without_refraction,
+        topocentric_zenith_angle,
     };
     use crate::test_fixtures::{
         AZIMUTH, REFERENCE_LATITUDE_DEGREES, REFERENCE_PRESSURE_MILLIBARS,
         REFERENCE_TEMPERATURE_CELSIUS, TOPOCENTRIC_DECLINATION, TOPOCENTRIC_HOUR_ANGLE, ZENITH,
+        assert_same_bits,
     };
 
     #[test]
@@ -192,18 +242,9 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn refraction_vanishes_below_horizon_cutoff() {
-        for &e0 in &[
-            -90.0_f64,
-            -10.0_f64,
-            -1.0_f64,
-            HORIZON_CUTOFF_ELEVATION_DEGREES - f64::EPSILON,
-        ] {
-            assert_eq!(atmospheric_refraction(e0, 1010.0, 10.0), 0.0_f64);
+        for &e0 in &[-90.0_f64, -10.0_f64, -1.0_f64, (-0.833_37_f64).next_down()] {
+            assert_same_bits(atmospheric_refraction(e0, 1010.0, 10.0), 0.0_f64);
         }
     }
 
@@ -212,7 +253,8 @@ mod tests {
         let p = STANDARD_PRESSURE_MILLIBARS;
         let t = REFERENCE_TEMPERATURE_KELVIN - 273.0_f64;
         for &e0 in &[
-            HORIZON_CUTOFF_ELEVATION_DEGREES,
+            -0.833_37_f64,
+            (-0.833_37_f64).next_up(),
             0.0_f64,
             10.0_f64,
             45.0_f64,
@@ -329,6 +371,14 @@ mod tests {
             let signed = astronomers_azimuth_signed(input);
             assert!((signed - expected).abs() < 1e-12_f64);
             assert!(signed > -180.0_f64 && signed <= 180.0_f64);
+        }
+    }
+
+    #[test]
+    fn elevation_resolves_small_offsets_from_zenith_and_nadir() {
+        for hour in [1e-7_f64, 180.0_f64 - 1e-7_f64] {
+            let elevation = topocentric_elevation_without_refraction(0.0, 0.0, hour);
+            assert!((elevation - (90.0_f64 - hour)).abs() < 1e-12_f64);
         }
     }
 

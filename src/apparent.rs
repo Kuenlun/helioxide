@@ -5,13 +5,13 @@
 //! Apparent sun longitude (`λ`) and aberration correction (`Δτ`). Sections 3.6 and 3.7.
 
 /// Aberration constant `20.4898"` of equation 26.
-const ABERRATION_CONSTANT_ARCSECONDS: f64 = 20.4898;
+pub(crate) const ABERRATION_CONSTANT_ARCSECONDS: f64 = 20.4898;
 
 /// `Δτ = -20.4898" / (3600 · R)` (degrees). Equation 26.
 #[inline]
 #[must_use]
 pub const fn aberration_correction(earth_radius_vector: f64) -> f64 {
-    -ABERRATION_CONSTANT_ARCSECONDS / (3600.0 * earth_radius_vector)
+    -ABERRATION_CONSTANT_ARCSECONDS / (crate::helper::ARCSECONDS_PER_DEGREE * earth_radius_vector)
 }
 
 /// `λ = Θ + Δψ + Δτ` (degrees). Equation 27.

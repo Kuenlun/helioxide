@@ -50,25 +50,24 @@ pub fn topocentric_equatorial_coordinates(
     // Normalizing (cos φ, k sin φ) gives (cos u, sin u) directly
     // because tan u = k tan φ in equation 34.
     let polar = EARTH_POLAR_RADIUS_FACTOR * sin_phi;
-    let norm = polar.mul_add(polar, cos_phi * cos_phi).sqrt();
+    let norm = polar.hypot(cos_phi);
     let (sin_u, cos_u) = (polar / norm, cos_phi / norm);
     let elevation_normalised = observer_elevation / EARTH_EQUATORIAL_RADIUS_METRES;
     let x = elevation_normalised.mul_add(cos_phi, cos_u);
     let y = elevation_normalised.mul_add(sin_phi, EARTH_POLAR_RADIUS_FACTOR * sin_u);
 
-    // Equations 37 and 39 share the `cos δ − x·sin ξ·cos H` denominator.
     let (sin_h, cos_h) = observer_local_hour_angle.to_radians().sin_cos();
     let (sin_delta, cos_delta) = geocentric_declination.to_radians().sin_cos();
     let sin_xi = equatorial_horizontal_parallax.to_radians().sin();
     let x_sin_xi = x * sin_xi;
-    let denominator = (-x_sin_xi).mul_add(cos_h, cos_delta);
-    let delta_alpha_rad = (-x_sin_xi * sin_h).atan2(denominator);
-    let delta_alpha = delta_alpha_rad.to_degrees();
+    let radial = (-x_sin_xi).mul_add(cos_h, cos_delta);
+    let east = -x_sin_xi * sin_h;
+    let delta_alpha = east.atan2(radial).to_degrees();
 
-    let topocentric_declination_numerator = (-y).mul_add(sin_xi, sin_delta) * delta_alpha_rad.cos();
-    let delta_prime = topocentric_declination_numerator
-        .atan2(denominator)
-        .to_degrees();
+    // The projected length keeps equation 39 in the declination quadrant
+    // even when the radial component vanishes or changes sign.
+    let north = (-y).mul_add(sin_xi, sin_delta);
+    let delta_prime = north.atan2(radial.hypot(east)).to_degrees();
 
     TopocentricEquatorialCoordinates {
         right_ascension: geocentric_right_ascension + delta_alpha,
@@ -101,6 +100,27 @@ mod tests {
         );
         assert!((coords.right_ascension - 202.227_04).abs() < 1e-4_f64);
         assert!((coords.declination - -9.316_179).abs() < 1e-4_f64);
+    }
+
+    #[test]
+    fn declination_uses_the_length_of_the_equatorial_projection() {
+        let parallax = equatorial_horizontal_parallax(1.0);
+        for height in [2.0e11_f64, f64::MAX] {
+            let angle = 20.0_f64;
+            let hour = 5.0_f64;
+            let result =
+                topocentric_equatorial_coordinates(0.0, angle, hour, parallax, 0.0, height);
+            // In the observer's meridian frame, parallax shifts only the radial component.
+            let (vertical, horizontal) = angle.to_radians().sin_cos();
+            let (sin_hour, cos_hour) = hour.to_radians().sin_cos();
+            let shift =
+                (1.0_f64 + height / EARTH_EQUATORIAL_RADIUS_METRES) * parallax.to_radians().sin();
+            let radial = horizontal.mul_add(cos_hour, -shift);
+            let expected = vertical
+                .atan2(radial.hypot(horizontal * sin_hour))
+                .to_degrees();
+            assert!((result.declination - expected).abs() < 1e-12_f64);
+        }
     }
 
     #[test]

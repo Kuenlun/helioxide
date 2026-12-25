@@ -4,8 +4,9 @@
 
 //! Time inputs for the SPA pipeline.
 
+use core::{error::Error, fmt};
+
 use jiff::{ZonedDateTime, civil::DateTime, tz::Offset};
-use thiserror::Error;
 
 /// IERS bound on `|DUT1| < 1 s` (leap seconds keep UT1 within this band).
 const DUT1_LIMIT_SECONDS: f64 = 1.0;
@@ -21,24 +22,46 @@ pub const MAX_ABS_DELTA_T_SECONDS: f64 = SECONDS_PER_DAY;
 pub(crate) const SECONDS_PER_DAY: f64 = 86_400.0;
 
 /// Invalid time input or unrepresentable solar event.
-#[derive(Debug, Clone, PartialEq, Error)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SpaTimeError {
     /// DUT1 is non-finite or outside the open interval (-1, 1) seconds.
-    #[error("DUT1 must lie in the open interval (-1, 1) s, got {0}")]
     Dut1OutOfRange(f64),
     /// UTC year lies outside the SPA model's supported interval.
-    #[error("UTC year {0} must lie in [-2000, 6000]")]
     YearOutOfRange(i32),
     /// Calendar label belongs to the skipped Gregorian reform dates.
-    #[error("dates 1582-10-05 through 1582-10-14 do not exist in the SPA mixed calendar")]
     GregorianReformGap,
     /// Delta T is non-finite or exceeds one day in magnitude.
-    #[error("delta T {0} s must be finite and lie in [-86400, 86400]")]
     DeltaTOutOfRange(f64),
     /// An event lies outside the bounded search interval or date range.
-    #[error("solar event is outside the representable date or search interval")]
     EventOutOfRange,
 }
+
+impl fmt::Display for SpaTimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dut1OutOfRange(value) => write!(
+                f,
+                "DUT1 must lie in the open interval (-{DUT1_LIMIT_SECONDS}, {DUT1_LIMIT_SECONDS}) s, got {value}"
+            ),
+            Self::YearOutOfRange(year) => write!(
+                f,
+                "UTC year {year} must lie in [{MIN_SPA_YEAR}, {MAX_SPA_YEAR}]"
+            ),
+            Self::GregorianReformGap => f.write_str(
+                "dates 1582-10-05 through 1582-10-14 do not exist in the SPA mixed calendar",
+            ),
+            Self::DeltaTOutOfRange(value) => write!(
+                f,
+                "delta T {value} s must be finite and lie in [-{MAX_ABS_DELTA_T_SECONDS}, {MAX_ABS_DELTA_T_SECONDS}]"
+            ),
+            Self::EventOutOfRange => {
+                f.write_str("solar event is outside the representable date or search interval")
+            }
+        }
+    }
+}
+
+impl Error for SpaTimeError {}
 
 pub(crate) fn validate_spa_time(utc: DateTime, delta_t: f64) -> Result<(), SpaTimeError> {
     let year = i32::from(utc.year());
@@ -91,7 +114,11 @@ impl SpaDateTime {
     }
 
     pub(crate) fn utc(&self) -> DateTime {
-        Offset::UTC.to_datetime(self.datetime.timestamp())
+        if self.datetime.offset() == Offset::UTC {
+            self.datetime.datetime()
+        } else {
+            Offset::UTC.to_datetime(self.datetime.timestamp())
+        }
     }
 
     /// Civil instant and its time zone.
@@ -126,7 +153,7 @@ impl From<ZonedDateTime> for SpaDateTime {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::test_fixtures::utc;
+    use crate::test_fixtures::{assert_same_bits, utc};
     use jiff::{Timestamp, tz::TimeZone};
 
     fn dt() -> ZonedDateTime {
@@ -134,23 +161,15 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn new_defaults_dut1_to_zero() {
-        assert_eq!(SpaDateTime::new(dt()).dut1(), 0.0_f64);
+        assert_same_bits(SpaDateTime::new(dt()).dut1(), 0.0_f64);
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn try_with_dut1_accepts_open_unit_interval() {
         for dut1 in [-0.999_f64, -0.5_f64, 0.0_f64, 0.5_f64, 0.999_f64] {
             let stored = SpaDateTime::new(dt()).try_with_dut1(dut1).unwrap().dut1();
-            assert_eq!(stored, dut1);
+            assert_same_bits(stored, dut1);
         }
     }
 
@@ -192,15 +211,11 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn with_datetime_preserves_dut1_and_swaps_instant() {
         let original = SpaDateTime::try_new(dt(), 0.25).unwrap();
         let new_instant = utc(2030, 1, 2, 3, 4, 5);
         let retargeted = original.with_datetime(new_instant.clone());
-        assert_eq!(retargeted.dut1(), 0.25_f64);
+        assert_same_bits(retargeted.dut1(), 0.25_f64);
         assert_eq!(retargeted.datetime(), &new_instant);
     }
 
@@ -269,6 +284,7 @@ mod tests {
         for (error, word) in [
             (SpaTimeError::Dut1OutOfRange(1.0), "DUT1"),
             (SpaTimeError::YearOutOfRange(6001), "year"),
+            (SpaTimeError::GregorianReformGap, "1582-10-05"),
             (SpaTimeError::DeltaTOutOfRange(f64::NAN), "delta T"),
             (SpaTimeError::EventOutOfRange, "event"),
         ] {
