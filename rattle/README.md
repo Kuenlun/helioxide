@@ -26,7 +26,7 @@ Use x86-64-v3 Linux, a systemd user session with cgroup v2, Bash, GCC, Python 3.
 
 The first command prepares the compiler, checks the numerical bounds, proves the programs, runs the test suites and checks events on every supported calendar date. The first verification of the standard library takes most of the time. Later builds reuse Bazel's validated outputs. The driver serializes local builds, limits CPU use to three cores and disables swap for the build. Its memory limit is the smaller of 7,680 MiB and the available memory above a 4,096 MiB reserve. The driver also stops its own process group if available memory drops below the reserve during a build. Close memory-intensive applications before retrying.
 
-`run` prints the Alicante example. `install` writes `helioxide-rattle` to `~/.local/bin`. Use `setup` to install only the toolchain or `build` to produce `rattle/bazel-bin/cli/sun`. Set `HELIOXIDE_PREFIX` to change the installation prefix.
+`run` prints the Alicante example. `install` writes `helioxide-rattle` to `~/.local/bin`. Use `setup` to install only the toolchain or `build` to produce `rattle/bazel-bin/cli/sun`. Set `HELIOXIDE_PREFIX` to change the installation prefix. Relative paths resolve from the directory where you invoke the command.
 
 The [installer](prepare) pins the upstream sources, Bazelisk and a [community compiler build](https://github.com/CS21B043/rattle-bench/releases/tag/rattle-3237c1496). Its SHA-256 matches [independent bootstraps](https://github.com/anthropics/rattle/issues/13#issuecomment-7861910747). Only proof scheduling changes in the distribution. Bazel builds the standard library proofs locally with `checked=off`, which disables the upstream precomputed proof cache.
 

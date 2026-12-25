@@ -29,4 +29,7 @@ jobs:
         run: ./rattle/helioxide package
       - name: Check Rattle positions and civil-day events against Rust
         shell: bash
-        run: ./rattle/bazel-bin/bench/spa --csv | cargo bench --locked --bench spa -- --check-rattle
+        run: |
+          toolchain=$(python3 -Ic 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["toolchain"]["channel"])' < rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          ./rattle/bazel-bin/bench/spa --csv | cargo +"$toolchain" bench --locked --bench spa -- --check-rattle
