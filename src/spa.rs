@@ -701,7 +701,7 @@ mod tests {
         AZIMUTH, GEOCENTRIC_RIGHT_ASCENSION, LOCAL_HOUR_ANGLE, REFERENCE_DELTA_T_SECONDS,
         REFERENCE_SURFACE_AZIMUTH_ROTATION_DEGREES, REFERENCE_SURFACE_SLOPE_DEGREES,
         TOPOCENTRIC_DECLINATION, TOPOCENTRIC_HOUR_ANGLE, TRUE_OBLIQUITY, ZENITH,
-        assert_display_errors, reference_datetime, reference_observer, utc,
+        assert_display_errors, assert_same_bits, reference_datetime, reference_observer, utc,
     };
 
     #[test]
@@ -811,10 +811,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn compute_wires_intermediates_to_section_functions() {
         use crate::{
             apparent, equation_of_time, horizontal, incidence, julian, nutation, obliquity,
@@ -834,29 +830,29 @@ mod tests {
         let jc = ut_days / julian::DAYS_PER_CENTURY;
         let jce = tt_days / julian::DAYS_PER_CENTURY;
         let jme = julian::julian_ephemeris_millennium(jce);
-        assert_eq!(p.julian_day, julian::julian_day(&dt));
-        assert_eq!(p.julian_ephemeris_day, julian::J2000 + tt_days);
-        assert_eq!(p.julian_century, jc);
-        assert_eq!(p.julian_ephemeris_century, jce);
-        assert_eq!(p.julian_ephemeris_millennium, jme);
+        assert_same_bits(p.julian_day, julian::julian_day(&dt));
+        assert_same_bits(p.julian_ephemeris_day, julian::J2000 + tt_days);
+        assert_same_bits(p.julian_century, jc);
+        assert_same_bits(p.julian_ephemeris_century, jce);
+        assert_same_bits(p.julian_ephemeris_millennium, jme);
 
         let [x0, x1, x2, x3, x4] = nutation::fundamental_arguments(jce);
-        assert_eq!(p.mean_elongation_moon_sun, x0);
-        assert_eq!(p.mean_anomaly_sun, x1);
-        assert_eq!(p.mean_anomaly_moon, x2);
-        assert_eq!(p.argument_latitude_moon, x3);
-        assert_eq!(p.ascending_longitude_moon, x4);
+        assert_same_bits(p.mean_elongation_moon_sun, x0);
+        assert_same_bits(p.mean_anomaly_sun, x1);
+        assert_same_bits(p.mean_anomaly_moon, x2);
+        assert_same_bits(p.argument_latitude_moon, x3);
+        assert_same_bits(p.ascending_longitude_moon, x4);
 
-        assert_eq!(
+        assert_same_bits(
             p.mean_obliquity_arcseconds,
             obliquity::mean_obliquity_of_ecliptic_arcseconds(jme),
         );
 
         let r = p.earth_radius_vector;
-        assert_eq!(p.aberration_correction, apparent::aberration_correction(r));
-        assert_eq!(
+        assert_same_bits(p.aberration_correction, apparent::aberration_correction(r));
+        assert_same_bits(
             p.equatorial_horizontal_parallax,
-            parallax::equatorial_horizontal_parallax(r)
+            parallax::equatorial_horizontal_parallax(r),
         );
 
         let xi = parallax::equatorial_horizontal_parallax(r);
@@ -868,9 +864,9 @@ mod tests {
             observer.latitude(),
             observer.elevation(),
         );
-        assert_eq!(
+        assert_same_bits(
             p.parallax_in_right_ascension,
-            topocentric.parallax_in_right_ascension
+            topocentric.parallax_in_right_ascension,
         );
 
         let e0 = horizontal::topocentric_elevation_without_refraction(
@@ -880,20 +876,20 @@ mod tests {
         );
         let delta_e =
             horizontal::atmospheric_refraction(e0, observer.pressure(), observer.temperature());
-        assert_eq!(p.topocentric_elevation_unrefracted, e0);
-        assert_eq!(p.atmospheric_refraction, delta_e);
-        assert_eq!(
+        assert_same_bits(p.topocentric_elevation_unrefracted, e0);
+        assert_same_bits(p.atmospheric_refraction, delta_e);
+        assert_same_bits(
             p.topocentric_elevation_corrected,
             horizontal::topocentric_elevation_corrected(e0, delta_e),
         );
 
-        assert_eq!(
+        assert_same_bits(
             p.astronomers_azimuth_signed,
             horizontal::astronomers_azimuth_signed(p.astronomers_azimuth),
         );
 
         let surface = reference_surface();
-        assert_eq!(
+        assert_same_bits(
             p.surface_incidence(surface),
             incidence::surface_incidence_angle(
                 p.topocentric_zenith,
@@ -904,7 +900,7 @@ mod tests {
         );
 
         let m = equation_of_time::sun_mean_longitude(jme);
-        assert_eq!(
+        assert_same_bits(
             p.equation_of_time,
             equation_of_time::equation_of_time(
                 m,
@@ -921,52 +917,40 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn observer_constants_match_published_references() {
-        assert_eq!(
+        assert_same_bits(
             Observer::REFERENCE_PRESSURE_MILLIBARS,
             crate::horizontal::STANDARD_PRESSURE_MILLIBARS,
         );
-        assert_eq!(Observer::REFERENCE_PRESSURE_MILLIBARS, 1_010.0_f64);
-        assert_eq!(
+        assert_same_bits(Observer::REFERENCE_PRESSURE_MILLIBARS, 1_010.0_f64);
+        assert_same_bits(
             Observer::REFERENCE_TEMPERATURE_CELSIUS,
             crate::horizontal::REFERENCE_TEMPERATURE_KELVIN
                 - crate::horizontal::KELVIN_OFFSET_FROM_CELSIUS,
         );
-        assert_eq!(Observer::REFERENCE_TEMPERATURE_CELSIUS, 10.0_f64);
-        assert_eq!(Observer::ISA_PRESSURE_MILLIBARS, 1_013.25_f64);
-        assert_eq!(Observer::ISA_TEMPERATURE_CELSIUS, 15.0_f64);
+        assert_same_bits(Observer::REFERENCE_TEMPERATURE_CELSIUS, 10.0_f64);
+        assert_same_bits(Observer::ISA_PRESSURE_MILLIBARS, 1_013.25_f64);
+        assert_same_bits(Observer::ISA_TEMPERATURE_CELSIUS, 15.0_f64);
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn observer_try_with_reference_atmosphere_uses_paper_constants() {
         let obs = Observer::try_with_reference_atmosphere(38.346_02, -0.490_68, 3.0).unwrap();
-        assert_eq!(obs.latitude(), 38.346_02_f64);
-        assert_eq!(obs.longitude(), -0.490_68_f64);
-        assert_eq!(obs.elevation(), 3.0_f64);
-        assert_eq!(obs.pressure(), Observer::REFERENCE_PRESSURE_MILLIBARS);
-        assert_eq!(obs.temperature(), Observer::REFERENCE_TEMPERATURE_CELSIUS);
+        assert_same_bits(obs.latitude(), 38.346_02_f64);
+        assert_same_bits(obs.longitude(), -0.490_68_f64);
+        assert_same_bits(obs.elevation(), 3.0_f64);
+        assert_same_bits(obs.pressure(), Observer::REFERENCE_PRESSURE_MILLIBARS);
+        assert_same_bits(obs.temperature(), Observer::REFERENCE_TEMPERATURE_CELSIUS);
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn observer_try_at_sea_level_isa_uses_isa_constants() {
         let obs = Observer::try_at_sea_level_isa(40.0, -3.0).unwrap();
-        assert_eq!(obs.latitude(), 40.0_f64);
-        assert_eq!(obs.longitude(), -3.0_f64);
-        assert_eq!(obs.elevation(), 0.0_f64);
-        assert_eq!(obs.pressure(), Observer::ISA_PRESSURE_MILLIBARS);
-        assert_eq!(obs.temperature(), Observer::ISA_TEMPERATURE_CELSIUS);
+        assert_same_bits(obs.latitude(), 40.0_f64);
+        assert_same_bits(obs.longitude(), -3.0_f64);
+        assert_same_bits(obs.elevation(), 0.0_f64);
+        assert_same_bits(obs.pressure(), Observer::ISA_PRESSURE_MILLIBARS);
+        assert_same_bits(obs.temperature(), Observer::ISA_TEMPERATURE_CELSIUS);
     }
 
     #[test]
@@ -982,30 +966,22 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn observer_temperature_floor_matches_equation_42_offset() {
-        assert_eq!(
+        assert_same_bits(
             Observer::TEMPERATURE_FLOOR_CELSIUS_EXCLUSIVE,
             -crate::horizontal::KELVIN_OFFSET_FROM_CELSIUS,
         );
-        assert_eq!(Observer::TEMPERATURE_FLOOR_CELSIUS_EXCLUSIVE, -273.0_f64);
+        assert_same_bits(Observer::TEMPERATURE_FLOOR_CELSIUS_EXCLUSIVE, -273.0_f64);
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn observer_try_new_round_trips_through_accessors() {
         let obs = Observer::try_new(39.742_476, -105.1786, 1830.14, 820.0, 11.0).unwrap();
-        assert_eq!(obs.latitude(), 39.742_476_f64);
-        assert_eq!(obs.longitude(), -105.178_6_f64);
-        assert_eq!(obs.elevation(), 1_830.14_f64);
-        assert_eq!(obs.pressure(), 820.0_f64);
-        assert_eq!(obs.temperature(), 11.0_f64);
+        assert_same_bits(obs.latitude(), 39.742_476_f64);
+        assert_same_bits(obs.longitude(), -105.178_6_f64);
+        assert_same_bits(obs.elevation(), 1_830.14_f64);
+        assert_same_bits(obs.pressure(), 820.0_f64);
+        assert_same_bits(obs.temperature(), 11.0_f64);
     }
 
     #[test]
@@ -1140,14 +1116,10 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn surface_try_new_round_trips_through_accessors() {
         let surface = Surface::try_new(30.0, -10.0).unwrap();
-        assert_eq!(surface.slope(), 30.0_f64);
-        assert_eq!(surface.azimuth_rotation(), -10.0_f64);
+        assert_same_bits(surface.slope(), 30.0_f64);
+        assert_same_bits(surface.azimuth_rotation(), -10.0_f64);
     }
 
     #[test]
@@ -1194,14 +1166,10 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn surface_horizontal_and_default_are_equivalent() {
         let h = Surface::horizontal();
-        assert_eq!(h.slope(), 0.0_f64);
-        assert_eq!(h.azimuth_rotation(), 0.0_f64);
+        assert_same_bits(h.slope(), 0.0_f64);
+        assert_same_bits(h.azimuth_rotation(), 0.0_f64);
         assert_eq!(Surface::default(), h);
     }
 

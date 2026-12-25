@@ -73,6 +73,19 @@ pub(crate) const TOPOCENTRIC_DECLINATION: f64 = -9.316_179;
 pub(crate) const ZENITH: f64 = 50.111_62;
 pub(crate) const AZIMUTH: f64 = 194.340_24;
 
+#[track_caller]
+pub(crate) fn assert_same_bits(actual: f64, expected: f64) {
+    assert!(
+        expected.is_finite(),
+        "non-finite reference value {expected:?}"
+    );
+    assert_eq!(
+        actual.to_bits(),
+        expected.to_bits(),
+        "{actual:?} != {expected:?}"
+    );
+}
+
 pub(crate) fn assert_display_errors(value: &impl fmt::Display) {
     struct Budget(usize);
 

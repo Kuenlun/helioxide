@@ -382,7 +382,7 @@ mod tests {
         assert!((jc - jce).abs() < f64::EPSILON);
 
         let jme = julian_ephemeris_millennium(jce);
-        assert!((jme * 10.0 - jce).abs() < f64::EPSILON);
+        assert!(jme.mul_add(10.0, -jce).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -458,7 +458,7 @@ mod tests {
     #[test]
     fn calendar_projection_rejects_missing_local_calendar_labels() {
         for date in [utc(1582, 10, 4, 20, 0, 0), utc(-1000, 2, 28, 20, 0, 0)] {
-            let jd = julian_day(&SpaDateTime::new(date.clone()));
+            let jd = julian_day(&SpaDateTime::new(date));
             assert!(
                 calendar_date_from_julian_day(jd, &TimeZone::get("Asia/Tokyo").unwrap()).is_none()
             );

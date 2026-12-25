@@ -180,6 +180,7 @@ mod tests {
     use crate::test_fixtures::{
         AZIMUTH, REFERENCE_LATITUDE_DEGREES, REFERENCE_PRESSURE_MILLIBARS,
         REFERENCE_TEMPERATURE_CELSIUS, TOPOCENTRIC_DECLINATION, TOPOCENTRIC_HOUR_ANGLE, ZENITH,
+        assert_same_bits,
     };
 
     #[test]
@@ -241,13 +242,9 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn refraction_vanishes_below_horizon_cutoff() {
         for &e0 in &[-90.0_f64, -10.0_f64, -1.0_f64, (-0.833_37_f64).next_down()] {
-            assert_eq!(atmospheric_refraction(e0, 1010.0, 10.0), 0.0_f64);
+            assert_same_bits(atmospheric_refraction(e0, 1010.0, 10.0), 0.0_f64);
         }
     }
 
