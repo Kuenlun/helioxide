@@ -5,7 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased](https://github.com/Kuenlun/helioxide/compare/v0.8.0...HEAD)
+## [Unreleased](https://github.com/Kuenlun/helioxide/compare/v0.8.1...HEAD)
+
+## [0.8.1](https://github.com/Kuenlun/helioxide/compare/v0.8.0...v0.8.1) - 2026-12-25
+
+### Added
+
+- Compare the Rust implementation with Helioxide Rattle using `cargo bench --locked --bench spa -- --check-rattle`. The command reads the Rattle CSV export from standard input and checks all 55 fields of each of the 4,096 cases. The README compares C, Rust and Rattle and links to the benchmark procedure. ([#113](https://github.com/Kuenlun/helioxide/pull/113), [#114](https://github.com/Kuenlun/helioxide/pull/114))
+
+### Changed
+
+- Speed up solar calculations by vectorizing the `L1` longitude terms, precomputing `L5`, sharing the projection for elevation and azimuth, and avoiding an extra nutation calculation in `SolarDay`. Adding the large `L1` constant last also reduces rounding error. ([#113](https://github.com/Kuenlun/helioxide/pull/113))
+- Return sunrise, solar noon and sunset with nanosecond resolution. The CLI can now print up to nine fractional digits for these times. ([#113](https://github.com/Kuenlun/helioxide/pull/113))
+
+### Fixed
+
+- Preserve subsecond differences in `SolarPosition` and `SolarDay` when two instants round to the same `f64` Julian day. Use the correctly rounded SPA cutoff so that atmospheric refraction applies at an unrefracted elevation of −0.83337°. ([#113](https://github.com/Kuenlun/helioxide/pull/113))
+- Keep solar noon on the requested local date across clock changes and midnight. Return `SpaTimeError::EventOutOfRange` when that date has no transit. ([#113](https://github.com/Kuenlun/helioxide/pull/113))
+- Detect very short polar days and nights, refine slow horizon crossings and avoid reporting the same sunrise or sunset on consecutive solar rotations. ([#113](https://github.com/Kuenlun/helioxide/pull/113))
+- Count Julian leap days and the 355 days of 1582 when estimating ΔT in `SolarPosition::compute` and `SolarDay::compute`. Preserve the first Gregorian day at positive UTC offsets. ([#113](https://github.com/Kuenlun/helioxide/pull/113))
+- Preserve small angles near the zenith, nadir and surface normal. Keep topocentric declination within its physical range at extreme observer elevations. ([#113](https://github.com/Kuenlun/helioxide/pull/113))
+- Return a write error when the command-line report cannot reach its destination, including when a reader closes the pipe. ([#113](https://github.com/Kuenlun/helioxide/pull/113))
+- Restore builds of the CLI, benchmark and integration tests with Rust 1.101 by removing the `thiserror` dependency. The public error types and messages stay the same. ([#113](https://github.com/Kuenlun/helioxide/pull/113))
 
 ## [0.8.0](https://github.com/Kuenlun/helioxide/compare/v0.7.0...v0.8.0) - 2026-12-11
 
