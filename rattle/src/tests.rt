@@ -32,6 +32,20 @@ fn almost_aligned_vectors_retain_their_angular_separation()
 }
 
 #[test]
+fn refraction_includes_the_first_representable_elevation_at_the_horizon()
+    panics_only_if { ⊤ }
+{
+    let cutoff = -0.83337_f64;
+    let below = f64::from_bits(cutoff.to_bits() + 1);
+    let above = f64::from_bits(cutoff.to_bits() - 1);
+    assert_eq!(horizontal::atmospheric_refraction(below, 1010.0, 10.0), 0.0);
+    for angle in [cutoff, above] {
+        let correction = horizontal::atmospheric_refraction(angle, 1010.0, 10.0);
+        assert!(correction.sub(0.6182479865292231).abs() < 1e-14);
+    }
+}
+
+#[test]
 fn sub_day_precision_selects_the_correct_side_of_the_refraction_cutoff()
     panics_only_if { ⊤ }
 {

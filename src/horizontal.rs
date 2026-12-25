@@ -16,13 +16,9 @@ pub const REFERENCE_TEMPERATURE_KELVIN: f64 = 283.0;
 /// `273` of equation 42's `273 + T` (the paper drops the `0.15` of strict IAU).
 pub const KELVIN_OFFSET_FROM_CELSIUS: f64 = 273.0;
 
-/// Solar disk radius used with the horizon refraction in appendix A.2.
-const SUN_RADIUS_DEGREES: f64 = 0.266_67;
-/// Typical atmospheric refraction at sunrise and sunset in appendix A.2.
-const HORIZON_REFRACTION_DEGREES: f64 = 0.5667;
-/// Unrounded upper-limb horizon, shared by refraction and daily events.
-pub(crate) const HORIZON_CUTOFF_ELEVATION_DEGREES: f64 =
-    -(SUN_RADIUS_DEGREES + HORIZON_REFRACTION_DEGREES);
+/// Round the decimal sum -(0.26667° + 0.5667°) once. Adding the binary64
+/// components would exclude the first elevation that receives refraction.
+pub(crate) const HORIZON_CUTOFF_ELEVATION_DEGREES: f64 = -0.833_37;
 
 /// A unit direction in the frame of the local vertical or a surface normal.
 /// The transverse components retain small separations even when the dot
@@ -176,10 +172,10 @@ pub const fn astronomers_azimuth_signed(astronomers_azimuth_zero_360: f64) -> f6
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::{
-        HORIZON_CUTOFF_ELEVATION_DEGREES, REFERENCE_TEMPERATURE_KELVIN,
-        STANDARD_PRESSURE_MILLIBARS, astronomers_azimuth, astronomers_azimuth_signed,
-        atmospheric_refraction, topocentric_azimuth_angle, topocentric_elevation_corrected,
-        topocentric_elevation_without_refraction, topocentric_zenith_angle,
+        REFERENCE_TEMPERATURE_KELVIN, STANDARD_PRESSURE_MILLIBARS, astronomers_azimuth,
+        astronomers_azimuth_signed, atmospheric_refraction, topocentric_azimuth_angle,
+        topocentric_elevation_corrected, topocentric_elevation_without_refraction,
+        topocentric_zenith_angle,
     };
     use crate::test_fixtures::{
         AZIMUTH, REFERENCE_LATITUDE_DEGREES, REFERENCE_PRESSURE_MILLIBARS,
@@ -250,12 +246,7 @@ mod tests {
         reason = "These cases require exact preservation of stored values or exact boundary results."
     )]
     fn refraction_vanishes_below_horizon_cutoff() {
-        for &e0 in &[
-            -90.0_f64,
-            -10.0_f64,
-            -1.0_f64,
-            HORIZON_CUTOFF_ELEVATION_DEGREES - f64::EPSILON,
-        ] {
+        for &e0 in &[-90.0_f64, -10.0_f64, -1.0_f64, (-0.833_37_f64).next_down()] {
             assert_eq!(atmospheric_refraction(e0, 1010.0, 10.0), 0.0_f64);
         }
     }
@@ -265,7 +256,8 @@ mod tests {
         let p = STANDARD_PRESSURE_MILLIBARS;
         let t = REFERENCE_TEMPERATURE_KELVIN - 273.0_f64;
         for &e0 in &[
-            HORIZON_CUTOFF_ELEVATION_DEGREES,
+            -0.833_37_f64,
+            (-0.833_37_f64).next_up(),
             0.0_f64,
             10.0_f64,
             45.0_f64,
