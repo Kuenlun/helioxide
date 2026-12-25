@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+//! Recurring civil-time rules in the TZif footer (POSIX TZ, RFC 9636 §3.3).
+
+use super::{Period, DAY};
+
+const HOUR: i32 = 3600;
+const MAX_HOURS: u16 = 24;
+const EXTENDED_HOURS: u16 = 167;
+const MONTHS_PER_YEAR: u16 = 12;
+const LAST_WEEK: u16 = 5;
+const COMMON_DAYS: u16 = 365;
+const CYCLE_YEARS: u16 = 400;
+const CYCLE_DAYS: u64 = 146_097;
+const CYCLE_SECONDS: i64 = CYCLE_DAYS as i64 * DAY;
+const JANUARY_2001: i64 = 978_307_200;
+
+pub(super) fn period(bytes: &[u8], unix_seconds: i64, extended: bool) -> Option<Period> {
+    let mut tz = Cursor(bytes);
+    tz.name()?;
+    // POSIX offsets are added to wall time to obtain UTC.
+    let standard = -tz.clock(MAX_HOURS)?;
+    if tz.0.is_empty() {
+        return Some(Period { seconds: standard, start: i64::MIN, defined: true });
+    }
+    tz.name()?;
+    let summer = if tz.0.starts_with(b",") {
+        standard + HOUR
+    } else {
+        -tz.clock(MAX_HOURS)?
+    };
+    let enter = tz.change(extended)?;
+    let leave = tz.change(extended)?;
+    if !tz.0.is_empty() {
+        return None;
+    }
+    let start = enter.age(unix_seconds, standard);
+    let end = leave.age(unix_seconds, summer);
+    let (age, seconds) = if start <= end { (start, summer) } else { (end, standard) };
+    let start = unix_seconds.saturating_sub(age);
+    Some(Period { start, seconds, defined: true })
+}
+
+#[derive(Drop)]
+struct Cursor<'a>(&'a [u8]);
+
+impl Cursor<'_> {
+    fn eat(&mut self, prefix: &[u8]) -> bool {
+        if let Some(tail) = self.0.strip_prefix(prefix) {
+            self.0 = tail;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn name(&mut self) -> Option<()> {
+        let quoted = self.eat(b"<");
+        let length = self.0.iter().position(|byte| {
+            !byte.is_ascii_alphabetic()
+                && !(quoted && (byte.is_ascii_digit() || *byte == b'+' || *byte == b'-'))
+        })?;
+        let (name, tail) = self.0.split_at_checked(length)?;
+        self.0 = tail;
+        if length < 3 || name == b"-00" || (quoted && !self.eat(b">")) {
+            return None;
+        }
+        Some(())
+    }
+
+    fn number(&mut self, min: u16, max: u16) -> Option<u16>
+        ensures { (n : ℕ) → result ≡ Some n → (min ≤ n) × (n ≤ max) }
+    {
+        let length = self.0.iter().position(|b| !b.is_ascii_digit()).unwrap_or(self.0.len());
+        let (digits, tail) = self.0.split_at_checked(length)?;
+        self.0 = tail;
+        let n = core::str::from_utf8(digits).ok()?.parse::<u16>().ok()?;
+        if n >= min && n <= max { Some(n) } else { None }
+    }
+
+    fn clock(&mut self, max_hours: u16) -> Option<i32>
+        ensures {
+            (s : ℤ) → result ≡ Some s →
+            let limit = pos (max_hours + 1) *ℤ types.posix-HOUR in
+            (pos 0 <ℤ s +ℤ limit) × (s <ℤ limit)
+        }
+    {
+        let negative = self.eat(b"-");
+        if !negative {
+            self.eat(b"+");
+        }
+        let hours = self.number(0, max_hours)? as i32;
+        let mut seconds = hours * HOUR;
+        if self.eat(b":") {
+            seconds += self.number(0, 59)? as i32 * 60;
+            if self.eat(b":") {
+                seconds += self.number(0, 59)? as i32;
+            }
+        }
+        Some(if negative { -seconds } else { seconds })
+    }
+
+    fn change(&mut self, extended: bool) -> Option<Change> {
+        if !self.eat(b",") {
+            return None;
+        }
+        let date = if self.eat(b"M") {
+            let month = self.number(1, MONTHS_PER_YEAR)?;
+            if !self.eat(b".") {
+                return None;
+            }
+            let week = self.number(1, LAST_WEEK)?;
+            if !self.eat(b".") {
+                return None;
+            }
+            Date::Month { month, week, weekday: self.number(0, 6)? }
+        } else if self.eat(b"J") {
+            Date::Julian { n: self.number(1, COMMON_DAYS)? }
+        } else {
+            Date::Ordinal { n: self.number(0, COMMON_DAYS)? }
+        };
+        let clock = if self.eat(b"/") {
+            if !extended && (self.0.starts_with(b"+") || self.0.starts_with(b"-")) {
+                return None;
+            }
+            self.clock(if extended { EXTENDED_HOURS } else { MAX_HOURS })?
+        } else {
+            2 * HOUR
+        };
+        Some(Change { date, clock })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Date {
+    Month {
+        month: u16,
+        week: u16,
+        weekday: u16,
+        ghost valid: {
+            (1 ≤ month) × (month ≤ types.posix-MONTHS_PER_YEAR) ×
+            (1 ≤ week) × (week ≤ types.posix-LAST_WEEK) × (weekday < 7)
+        },
+    },
+    Julian { n: u16, ghost valid: { (1 ≤ n) × (n ≤ types.posix-COMMON_DAYS) } },
+    Ordinal { n: u16, ghost valid: { n ≤ types.posix-COMMON_DAYS } },
+}
+
+#[derive(Drop)]
+struct Change {
+    date: Date,
+    clock: i32,
+}
+
+// Remove leap days before dividing, correcting for the last day of
+// a four-year period, a short century and the full cycle.
+fn elapsed_years(days: u64) -> u16
+    requires { days < types.posix-CYCLE_DAYS }
+    ensures {
+        (result < types.posix-CYCLE_YEARS) × (specs.january result ≤ days) × (days < specs.january (result + 1))
+    }
+{
+    ((days - days / (4 * COMMON_DAYS as u64) + days / 36_524 - days / (CYCLE_DAYS - 1))
+        / COMMON_DAYS as u64) as u16
+}
+
+impl Change {
+    // Move the instant to the wall clock in use just before this transition,
+    // then move the rule itself to midnight. This also handles negative start
+    // hours and rules that spill into the next calendar year.
+    fn age(self, unix_seconds: i64, previous: i32) -> i64
+        ensures { (pos 0 ≤ℤ result) × (result <ℤ pos 2 *ℤ types.posix-CYCLE_SECONDS) }
+    {
+        let shifted = unix_seconds.rem_euclid(CYCLE_SECONDS) - JANUARY_2001
+            + previous as i64 - self.clock as i64;
+        let seconds = shifted.rem_euclid(CYCLE_SECONDS) as u64;
+        // A 400-year Gregorian cycle starts on a Monday. Keep another
+        // cycle before it to represent the previous year's last change.
+        let elapsed = elapsed_years(seconds / DAY as u64) + CYCLE_YEARS;
+        let now = seconds + CYCLE_SECONDS as u64;
+        let mut change = self.date.day(elapsed) as u64 * DAY as u64;
+        if change > now {
+            change = self.date.day(elapsed - 1) as u64 * DAY as u64;
+        }
+        (now - change) as i64
+    }
+}
+
+impl Date {
+    // Calendar day counted from January 1 of year 1.
+    fn day(self, completed: u16) -> u32
+        ensures {
+            let first = specs.january completed in
+            let year = completed + 1 in
+            let leap = (year % 4 ≡ 0) × ((¬ (year % 100 ≡ 0)) ⊎ (year % types.posix-CYCLE_YEARS ≡ 0)) in
+            let day = result in
+            (first ≤ day) × (day ≤ specs.january year) ×
+            ((n : ℕ) → self ≡ types.posix-Date.Ordinal n → day ≡ first + n) ×
+            ((n : ℕ) → self ≡ types.posix-Date.Julian n →
+                ((leap × (60 ≤ n)) → day ≡ first + n) ×
+                (¬ (leap × (60 ≤ n)) → day + 1 ≡ first + n)) ×
+            ((month week weekday : ℕ) → self ≡ types.posix-Date.Month month week weekday →
+                (day + 1) % 7 ≡ weekday)
+        }
+    {
+        let years = completed as u32;
+        let january = years * COMMON_DAYS as u32 + years / 4 - years / 100
+            + years / CYCLE_YEARS as u32;
+        let year = years + 1;
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % CYCLE_YEARS as u32 == 0);
+        match self {
+            Self::Ordinal { n } => january + n as u32,
+            Self::Julian { n } => {
+                let skip = if leap && n >= 60 { 1 } else { 0 };
+                january + (n as u32 - 1) + skip
+            }
+            Self::Month { month, week, weekday } => {
+                let first = january + month_start(month, leap);
+                let limit = january + month_start(month + 1, leap);
+                occurrence(first, limit, week, weekday)
+            }
+        }
+    }
+}
+
+// From March, each five-month block contains 153 days.
+fn month_start(month: u16, leap: bool) -> u32
+    requires { (1 ≤ month) × (month ≤ types.posix-MONTHS_PER_YEAR + 1) }
+    ensures {
+        let march = (153 * (month - 3) + 2) / 5 + 59 in
+        (month ≤ 2 → result ≡ (month - 1) * 31) ×
+        (2 < month → leap ≡ false → result ≡ march) ×
+        (2 < month → leap ≡ true → result ≡ march + 1)
+    }
+{
+    if month <= 2 {
+        (month as u32 - 1) * 31
+    } else {
+        (153 * (month as u32 - 3) + 2) / 5 + if leap { 60 } else { 59 }
+    }
+}
+
+fn occurrence(first: u32, limit: u32, week: u16, weekday: u16) -> u32
+    requires {
+        (first + 28 ≤ limit) × (limit ≤ first + 31) × (first + types.posix-LAST_WEEK * 7 ≤ 2 ^ 32) ×
+        (1 ≤ week) × (week ≤ types.posix-LAST_WEEK) × (weekday < 7)
+    }
+    ensures {
+        (first ≤ result) × (result < limit) × ((result + 1) % 7 ≡ weekday) ×
+        (week < types.posix-LAST_WEEK →
+            (first + (week - 1) * 7 ≤ result) × (result < first + week * 7)) ×
+        (week ≡ types.posix-LAST_WEEK → limit ≤ result + 7)
+    }
+{
+    let first_weekday = (first + 1) % 7;
+    let delta = (weekday as u32 + 7 - first_weekday) % 7;
+    let nth = first + delta + (week as u32 - 1) * 7;
+    // Week five means the final occurrence, even in a four-week month.
+    if nth >= limit { nth - 7 } else { nth }
+}

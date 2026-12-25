@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")"
+mode=${1:-check}
+case "$mode" in
+    setup|check) ;;
+    *) echo "Usage: $0 [setup|check]" >&2; exit 2 ;;
+esac
+if [[ $(uname -sm) != 'Linux x86_64' ]] || ! grep -qw avx2 /proc/cpuinfo; then
+    echo "This Rattle target requires x86-64 Linux with AVX2." >&2
+    exit 1
+fi
+
+prefix=${HELIOXIDE_PREFIX:-"$HOME/.local"}
+mkdir -p "$prefix/opt/rattle"
+exec 9>"$prefix/opt/rattle/build.lock"
+flock 9
+
+# A hosted runner already has a dedicated VM. On workstations, cap the whole process tree.
+scope=(nice -n 12)
+if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
+    scope=(python3 -I limit.py "${scope[@]}")
+fi
+
+dist=$("${scope[@]}" ./prepare)
+if [[ $mode == setup ]]; then
+    printf 'Rattle compiler: %s/rattle/build/rattle\n' "$dist"
+    exit 0
+fi
+export USE_BAZEL_VERSION
+USE_BAZEL_VERSION=$(<.bazelversion)
+export BAZELISK_VERIFY_SHA256=7f775b54bbec487efaf0f49ccda1d2ed02cd34f582edfdd6aeeec76e39ef585c
+bazel() {
+    "${scope[@]}" "$dist/bazelisk" --batch --nosystem_rc --nohome_rc \
+        --host_jvm_args=-Xmx640m --host_jvm_args=-XX:ActiveProcessorCount=3 "$@" \
+        --jobs=1 --lockfile_mode=error --override_module="rattle=$dist/rattle"
+}
+
+bazel test --nocache_test_results --nobuild_tests_only //...

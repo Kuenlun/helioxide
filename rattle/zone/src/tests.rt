@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+use super::{day_start, offset, posix, DAY, MAX_OFFSET, MIN_OFFSET};
+
+fn recurring(bytes: &[u8], unix_seconds: i64, extended: bool) -> Option<i32> {
+    Some(posix::period(bytes, unix_seconds, extended)?.seconds)
+}
+
+const MARCH: i64 = 2_374_102_800;
+const OCTOBER: i64 = 2_392_851_600;
+const MARCH_2100: i64 = 4_109_878_800;
+const MARCH_2400: i64 = 13_576_813_200;
+
+// Madrid in 2045. The first table is a placeholder for 32-bit readers.
+fn madrid() -> [u8; 162] {
+    let mut file = [0u8; 162];
+    file[..5].copy_from_slice(b"TZif3");
+    file[39] = 1;
+    file[43] = 1;
+    file[51..56].copy_from_slice(b"TZif3");
+    file[86] = 2;
+    file[90] = 2;
+    file[94] = 9;
+    file[95..103].copy_from_slice(&MARCH.to_be_bytes());
+    file[103..111].copy_from_slice(&OCTOBER.to_be_bytes());
+    file[111] = 1;
+    file[113..117].copy_from_slice(&3600i32.to_be_bytes());
+    file[119..123].copy_from_slice(&7200i32.to_be_bytes());
+    file[123] = 1;
+    file[124] = 4;
+    file[125..134].copy_from_slice(b"CET\0CEST\0");
+    file[134..].copy_from_slice(b"\nCET-1CEST,M3.5.0,M10.5.0/3\n");
+    file
+}
+
+#[test]
+fn transition_seconds_use_the_incoming_offset()
+    panics_only_if { ⊤ }
+{
+    let data = madrid();
+    assert_eq!(offset(&data, MARCH - 1), Some(3600));
+    assert_eq!(offset(&data, MARCH), Some(7200));
+    assert_eq!(offset(&data, OCTOBER - 1), Some(7200));
+    assert_eq!(offset(&data, OCTOBER), Some(3600));
+    // Both instants label 02:30 on the day the clocks go back.
+    assert_eq!(offset(&data, OCTOBER - 1800), Some(7200));
+    assert_eq!(offset(&data, OCTOBER + 1800), Some(3600));
+}
+
+#[test]
+fn legacy_tables_use_signed_times_and_stop_at_the_last_transition()
+    panics_only_if { ⊤ }
+{
+    let mut file = [0u8; 74];
+    file[..4].copy_from_slice(b"TZif");
+    file[35] = 2;
+    file[39] = 2;
+    file[43] = 8;
+    file[44..48].copy_from_slice(&(-1000i32).to_be_bytes());
+    file[48..52].copy_from_slice(&1000i32.to_be_bytes());
+    file[52] = 1;
+    file[54..58].copy_from_slice(&(-12_600i32).to_be_bytes());
+    file[60..64].copy_from_slice(&(-9000i32).to_be_bytes());
+    file[64] = 1;
+    file[65] = 4;
+    file[66..].copy_from_slice(b"NST\0NDT\0");
+    assert_eq!(offset(&file, i64::MIN), Some(-12_600));
+    assert_eq!(offset(&file, -1000), Some(-9000));
+    assert_eq!(offset(&file, 999), Some(-9000));
+    assert_eq!(offset(&file, 1000), None);
+    file[66..69].copy_from_slice(b"-00");
+    assert_eq!(offset(&file, -1001), None);
+    assert_eq!(day_start(&file, -DAY, -1001), None);
+    assert_eq!(day_start(&file, -DAY, 0), Some(-1000));
+}
+
+#[test]
+fn fixed_tables_and_offset_limits()
+    panics_only_if { ⊤ }
+{
+    let mut file = [0u8; 110];
+    file[..5].copy_from_slice(b"TZif2");
+    file[39] = 1;
+    file[43] = 4;
+    file[50..54].copy_from_slice(b"NPT\0");
+    let (first, rest) = file.split_at_mut(54);
+    rest[..54].copy_from_slice(first);
+    rest[54..].copy_from_slice(b"\n\n");
+    file[98..102].copy_from_slice(&20_700i32.to_be_bytes());
+    assert_eq!(offset(&file, i64::MAX), Some(20_700));
+    file[4] = b'4';
+    file[58] = b'4';
+    for seconds in [MIN_OFFSET, MAX_OFFSET] {
+        file[98..102].copy_from_slice(&seconds.to_be_bytes());
+        assert_eq!(offset(&file, 0), Some(seconds));
+    }
+    for seconds in [MIN_OFFSET - 1, MAX_OFFSET + 1] {
+        file[98..102].copy_from_slice(&seconds.to_be_bytes());
+        assert_eq!(offset(&file, 0), None);
+    }
+}
+
+#[test]
+fn recurring_rules_cross_century_and_leap_boundaries()
+    panics_only_if { ⊤ }
+{
+    let data = madrid();
+    assert_eq!(offset(&data, MARCH_2100 - 1), Some(3600));
+    assert_eq!(offset(&data, MARCH_2100), Some(7200));
+    assert_eq!(offset(&data, MARCH_2400 - 1), Some(3600));
+    assert_eq!(offset(&data, MARCH_2400), Some(7200));
+    assert_eq!(offset(&data, 127_190_217_600), Some(7200));
+    // Day 59 counts February 29, whereas J60 always means March 1.
+    let leap_day = 951_782_400;
+    assert_eq!(recurring(b"STD0DST,59/0,300", leap_day, true), Some(3600));
+    assert_eq!(recurring(b"STD0DST,J60/0,300", leap_day, true), Some(0));
+    assert_eq!(recurring(b"STD0DST,J60/0,300", 951_868_800, true), Some(3600));
+}
+
+#[test]
+fn signed_offsets_and_southern_summer()
+    panics_only_if { ⊤ }
+{
+    let rule = b"AEST-10AEDT,M10.1.0,M4.1.0/3";
+    assert_eq!(recurring(rule, 2_366_841_600, true), Some(39_600));
+    assert_eq!(recurring(rule, 2_382_480_000, true), Some(36_000));
+    assert_eq!(recurring(rule, i64::MIN, true), Some(39_600));
+    assert_eq!(recurring(rule, i64::MAX, true), Some(39_600));
+    assert_eq!(recurring(b"<+0545>-5:45", 0, true), Some(20_700));
+    assert_eq!(recurring(b"NST3:30", 0, true), Some(-12_600));
+    assert_eq!(recurring(b"XXX3EDT4,0/0,J365/23", 978_307_200, true), Some(-14_400));
+}
+
+#[test]
+fn extended_clocks_can_cross_new_year()
+    panics_only_if { ⊤ }
+{
+    let rule = b"STD0DST,J1/-2,J30";
+    let start = 1_609_452_000;
+    assert_eq!(recurring(rule, start - 1, true), Some(0));
+    assert_eq!(recurring(rule, start, true), Some(3600));
+    assert_eq!(recurring(rule, start, false), None);
+    assert_eq!(recurring(b"STD0DST,J1/168,J30", start, true), None);
+}
+
+#[test]
+fn truncation_and_invalid_indices_are_rejected()
+    panics_only_if { ⊤ }
+{
+    let mut data = madrid();
+    for end in 0..data.len() {
+        assert_eq!(offset(&data[..end], MARCH), None);
+    }
+    data[111] = 2;
+    assert_eq!(offset(&data, MARCH), None);
+    data[111] = 1;
+    data[124] = 9;
+    assert_eq!(offset(&data, MARCH), None);
+    data[124] = 4;
+    data[82] = 1;
+    assert_eq!(offset(&data, MARCH), None);
+    data[82] = 0;
+    data[83..87].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert_eq!(offset(&data, MARCH), None);
+    assert_eq!(recurring(b"STD0DST,M13.5.0,M10.5.0", 0, true), None);
+    assert_eq!(recurring(b"<-00>0", 0, true), None);
+}
+
+#[test]
+fn midnight_gaps_and_folds_follow_the_first_real_instant()
+    panics_only_if { ⊤ }
+{
+    let mut file = madrid();
+    let midnight = MARCH - 3600;
+    let known = midnight + 43_200;
+    file[95..103].copy_from_slice(&(midnight - 3600).to_be_bytes());
+    assert_eq!(day_start(&file, midnight, known), Some(midnight - 3600));
+
+    file[113..117].copy_from_slice(&7200i32.to_be_bytes());
+    file[119..123].copy_from_slice(&3600i32.to_be_bytes());
+    assert_eq!(day_start(&file, midnight, known), Some(midnight - 7200));
+    // Here the clock passes midnight, falls back into the previous day,
+    // and passes midnight a second time.
+    file[95..103].copy_from_slice(&(midnight - 5400).to_be_bytes());
+    assert_eq!(day_start(&file, midnight, known), Some(midnight - 7200));
+    assert_eq!(day_start(&file, midnight, midnight - 4500), None);
+    assert_eq!(day_start(&file, midnight + 1, known), None);
+}
+
+#[test]
+fn future_days_start_at_the_pre_transition_offset()
+    panics_only_if { ⊤ }
+{
+    let file = madrid();
+    let midnight = MARCH_2100 - 3600;
+    assert_eq!(day_start(&file, midnight, midnight + 43_200), Some(midnight - 3600));
+}

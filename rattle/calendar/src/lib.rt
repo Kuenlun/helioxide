@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+//! Integer civil dates with the Julian to Gregorian reform of October 1582.
+
+#![total]
+
+pub mod delta_t;
+
+#[cfg(test)]
+mod tests;
+
+use core::num::casts::FloatCast;
+use core::ops::{Add, Div, Mul, Sub};
+
+pub const SECONDS_PER_DAY: i64 = 86400;
+pub const NANOS_PER_SECOND: u32 = 1000000000;
+pub const UNIX_EPOCH_DAY: i64 = 2440588;
+pub const REFORM_DAY: i64 = 2299161;
+const YEAR_LIMIT: i32 = 9999;
+const FIRST_DAY_NUMBER: i64 = -1931076;
+const LAST_DAY_NUMBER: i64 = 5373484;
+
+// Start the year in March, after February's variable length. The two origins
+// count days from March 1 of year -12000 to day number zero in each calendar.
+const MARCH_EPOCH: i64 = 12000;
+const JULIAN_ORIGIN: i64 = 2661882;
+const GREGORIAN_ORIGIN: i64 = 2661790;
+const FOUR_YEARS: i64 = 1461;
+const FOUR_CENTURIES: i64 = 146097;
+
+/// A calendar label in astronomical year numbering. Year zero is 1 BCE.
+#[derive(Clone, Copy)]
+pub struct Date {
+    pub year: i32,
+    pub month: i32,
+    pub day: i32,
+}
+
+impl Date {
+    pub fn leap(self) -> bool
+        ensures { (result ≡ true) ↔ specs.Leap self.year }
+    {
+        self.year % 4 == 0 && (self.year <= 1582 || self.year % 100 != 0 || self.year % 400 == 0)
+    }
+
+    pub fn days_in_month(self) -> i32
+        ensures { (pos 0 ≤ℤ result) × (result ≤ℤ pos 31) }
+        ensures valid {
+            (d : ℤ) → ((pos 1 ≤ℤ d) × (d ≤ℤ result)) ↔ specs.HasDay self.year self.month d
+        }
+    {
+        match self.month {
+            2 => if self.leap() { 29 } else { 28 },
+            4 | 6 | 9 | 11 => 30,
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            _ => 0,
+        }
+    }
+
+    pub fn in_reform_gap(self) -> bool
+        ensures { (result ≡ true) ↔ specs.Gap self }
+    {
+        self.year == 1582 && self.month == 10 && self.day > 4 && self.day < 15
+    }
+
+    /// Integer Julian day number at noon, or None for a nonexistent label.
+    pub fn day_number(self) -> Option<i64>
+        ensures missing { (result ≡ None) ↔ ¬ specs.Valid self }
+        ensures exact { (n : ℤ) → (result ≡ Some n) ↔ (specs.Valid self × (n ≡ specs.number self)) }
+        ensures range { (n : ℤ) → result ≡ Some n → specs.InRange n }
+    {
+        if self.year < -YEAR_LIMIT || self.year > YEAR_LIMIT
+            || self.month < 1 || self.month > 12 || self.day < 1
+            || self.day > self.days_in_month() || self.in_reform_gap() {
+            return None;
+        }
+        let adjustment = if self.month <= 2 { 1_i64 } else { 0_i64 };
+        let year = self.year as i64 + MARCH_EPOCH - adjustment;
+        let month = self.month as i64 + adjustment * 12 - 3;
+        let days = 365 * year + year / 4 + (153 * month + 2) / 5 + self.day as i64 - 1;
+        if self.year > 1582 || (self.year == 1582 && (self.month > 10 || (self.month == 10 && self.day >= 15))) {
+            Some(days - year / 100 + year / 400 - GREGORIAN_ORIGIN)
+        } else {
+            Some(days - JULIAN_ORIGIN)
+        }
+    }
+
+    pub fn from_day_number(number: i64) -> Option<Date>
+        ensures missing { (result ≡ None) ↔ ¬ specs.InRange number }
+        ensures exact {
+            (d : types.Date) → (result ≡ Some d) ↔ (specs.Valid d × (specs.number d ≡ number))
+        }
+    {
+        if number < FIRST_DAY_NUMBER || number > LAST_DAY_NUMBER {
+            return None;
+        }
+        let (century, within) = if number >= REFORM_DAY {
+            let days = number + GREGORIAN_ORIGIN;
+            let block = (4 * days + 3) / FOUR_CENTURIES;
+            (block, days - FOUR_CENTURIES * block / 4)
+        } else {
+            (0, number + JULIAN_ORIGIN)
+        };
+        let march_year = (4 * within + 3) / FOUR_YEARS;
+        let ordinal = within - FOUR_YEARS * march_year / 4;
+        let m = (5 * ordinal + 2) / 153;
+        let carry = m / 10;
+        let year = century * 100 + march_year + carry - MARCH_EPOCH;
+        let date = Date {
+            year: year as i32,
+            month: (m + 3 - 12 * carry) as i32,
+            day: (ordinal - (153 * m + 2) / 5 + 1) as i32,
+        };
+        prove! { specs.Valid date × (specs.number date ≡ number) };
+        Some(date)
+    }
+
+    pub fn same(self, other: Date) -> bool
+        ensures { (result ≡ true) ↔ (self ≡ other) }
+    {
+        self.day == other.day && self.month == other.month && self.year == other.year
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct DateTime {
+    pub date: Date,
+    pub hour: i32,
+    pub minute: i32,
+    pub second: i32,
+    pub nanosecond: u32,
+}
+
+impl DateTime {
+    pub fn seconds_in_day(self) -> Option<i32>
+        ensures missing { (result ≡ None) ↔ ¬ specs.Clock self }
+        ensures exact { (s : ℤ) → (result ≡ Some s) ↔ (specs.Clock self × (s ≡ specs.clock self)) }
+        ensures range { (s : ℤ) → result ≡ Some s → (pos 0 ≤ℤ s) × (s <ℤ types.SECONDS_PER_DAY) }
+    {
+        if self.hour < 0 || self.hour > 23 || self.minute < 0 || self.minute > 59
+            || self.second < 0 || self.second > 59 || self.nanosecond >= NANOS_PER_SECOND {
+            return None;
+        }
+        Some((self.hour * 60 + self.minute) * 60 + self.second)
+    }
+
+    pub fn unix_seconds(self) -> Option<i64>
+        ensures missing { (result ≡ None) ↔ ¬ specs.Stamp self }
+        ensures exact { (n : ℤ) → (result ≡ Some n) ↔ (specs.Stamp self × (n ≡ specs.seconds self)) }
+    {
+        let days = self.date.day_number()? - UNIX_EPOCH_DAY;
+        Some(days * SECONDS_PER_DAY + self.seconds_in_day()? as i64)
+    }
+
+    pub fn from_unix(seconds: i64, nanosecond: u32) -> Option<DateTime>
+        ensures missing { (result ≡ None) ↔ ¬ specs.Representable seconds nanosecond }
+        ensures exact {
+            (t : types.DateTime) → (result ≡ Some t) ↔
+            (specs.Stamp t × (specs.seconds t ≡ seconds) × (t.nanosecond ≡ nanosecond))
+        }
+    {
+        if nanosecond >= NANOS_PER_SECOND {
+            return None;
+        }
+        let (day, clock) = split_second(seconds);
+        let date = Date::from_day_number(day)?;
+        Some(DateTime {
+            date,
+            hour: clock / 3600,
+            minute: clock / 60 % 60,
+            second: clock % 60,
+            nanosecond,
+        })
+    }
+
+    pub fn fraction(self) -> Option<f64>
+        ensures missing { (result ≡ None) ↔ ¬ specs.Clock self }
+        ensures ieee { (f : _) → result ≡ Some f → specs.Fraction self f }
+    {
+        let seconds = f64::from(self.seconds_in_day()?);
+        let subsecond = f64::from(self.nanosecond).div(f64::from(NANOS_PER_SECOND));
+        Some(seconds.add(subsecond).div(f64::rounded_from(SECONDS_PER_DAY)))
+    }
+
+    pub fn julian_day(self, dut1: f64) -> Option<f64>
+        ensures missing { (result ≡ None) ↔ ¬ (specs.Stamp self × specs.Dut1 dut1) }
+        ensures ieee { (jd : _) → result ≡ Some jd → specs.JulianDay self dut1 jd }
+    {
+        let (noon, phase) = self.julian_parts(dut1)?;
+        Some(noon.add(phase))
+    }
+
+    /// Integer noon and the UT1 fraction measured from that noon.
+    pub fn julian_parts(self, dut1: f64) -> Option<(f64, f64)>
+        ensures missing { (result ≡ None) ↔ ¬ (specs.Stamp self × specs.Dut1 dut1) }
+        ensures ieee { (p : _) → result ≡ Some p → specs.CivilParts self dut1 p.0 p.1 }
+    {
+        julian_parts(self.date.day_number()?, self.fraction()?, dut1)
+    }
+
+    /// Convert a whole Unix second without decomposing and rebuilding a civil date.
+    pub fn julian_parts_at_second(seconds: i64, dut1: f64) -> Option<(f64, f64)>
+        ensures missing { (result ≡ None) ↔ ¬ (specs.Representable seconds 0 × specs.Dut1 dut1) }
+        ensures ieee { (p : _) → result ≡ Some p → specs.UnixParts seconds dut1 p.0 p.1 }
+    {
+        let (day, clock) = split_second(seconds);
+        if day < FIRST_DAY_NUMBER || day > LAST_DAY_NUMBER {
+            return None;
+        }
+        julian_parts(day, f64::from(clock).div(f64::rounded_from(SECONDS_PER_DAY)), dut1)
+    }
+
+    /// Round to whole seconds before selecting the calendar, including midnight carries.
+    pub fn from_julian_day(jd: f64) -> Option<DateTime>
+        ensures valid {
+            (t : types.DateTime) → result ≡ Some t → specs.Finite jd × specs.Stamp t × (t.nanosecond ≡ 0)
+        }
+    {
+        if !jd.is_finite() {
+            return None;
+        }
+        let shifted = jd.add(0.5);
+        let day = shifted.floor();
+        let base: i64 = day.cast();
+        let seconds: i64 = shifted.sub(day).mul(f64::rounded_from(SECONDS_PER_DAY)).round().cast();
+        let epoch = base.checked_sub(UNIX_EPOCH_DAY)?.checked_mul(SECONDS_PER_DAY)?;
+        DateTime::from_unix(epoch.checked_add(seconds)?, 0)
+    }
+}
+
+#[inline]
+fn split_second(seconds: i64) -> (i64, i32)
+    ensures {
+        (pos 0 ≤ℤ result.1) × (result.1 <ℤ types.SECONDS_PER_DAY) ×
+        ((result.0 -ℤ types.UNIX_EPOCH_DAY) *ℤ types.SECONDS_PER_DAY +ℤ result.1 ≡ seconds)
+    }
+{
+    let day = seconds.div_euclid(SECONDS_PER_DAY) + UNIX_EPOCH_DAY;
+    (day, seconds.rem_euclid(SECONDS_PER_DAY) as i32)
+}
+
+fn julian_parts(day: i64, fraction: f64, dut1: f64) -> Option<(f64, f64)>
+    ensures missing { (result ≡ None) ↔ ¬ specs.Dut1 dut1 }
+    ensures ieee { (p : _) → result ≡ Some p → specs.Parts day fraction dut1 p.0 p.1 }
+{
+    if !(dut1.abs() < 1.0) {
+        return None;
+    }
+    let phase = fraction.sub(0.5).add(dut1.div(f64::rounded_from(SECONDS_PER_DAY)));
+    Some((f64::rounded_from(day), phase))
+}

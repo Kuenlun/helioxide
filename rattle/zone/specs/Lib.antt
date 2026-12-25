@@ -1,0 +1,8 @@
+-- SPDX-License-Identifier: MIT OR Apache-2.0
+-- Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+
+-- Days before January 1 after this many complete Gregorian years.
+abbrev pub january : ℕ → ℕ
+january y = y * 365 + y / 4 - y / 100 + y / 400

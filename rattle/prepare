@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+# Install a content-pinned compiler, its matching library sources and Bazelisk.
+set -euo pipefail
+
+prefix=${HELIOXIDE_PREFIX:-"$HOME/.local"}
+revision=3237c1496bb7566637d2bacf51c67d8c984d4e56
+bazelisk_version=1.31.0
+root="$prefix/opt/rattle"
+dest="$root/$revision"
+source_hash=4e5d430bc3da0ac290af65d97899923e08cb2941e95258d198666c8b752446f0
+archive_hash=05c736b843a8db2713e532f3c047bb35ba4d3f7d05e24341dc5c36dc4b74af8d
+compiler_hash=f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+scheduler_hash=575c8a3363f93b2de23243880830c6c15368b813bddb7a3bc5d34ab6c8b349a3
+bazelisk_hash=37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1
+
+verify() {
+    printf '%s  %s\n' "$1" "$2" | sha256sum --check --status || {
+        printf 'Unexpected SHA-256 for %s\n' "$2" >&2
+        exit 1
+    }
+}
+
+fetch() {
+    curl --fail --silent --show-error --location --proto '=https' --retry 3 --output "$1" "$2"
+    verify "$3" "$1"
+}
+
+verify_toolchain() {
+    verify "$compiler_hash" "$1/rattle/build/rattle"
+    verify "$scheduler_hash" "$1/rattle/bazel/proofs.bzl"
+    cmp "$1/rattle/.bazelversion" .bazelversion
+}
+
+mkdir -p "$prefix/bin" "$root"
+exec 8>"$root/install.lock"
+flock 8
+temp=$(mktemp -d "$root/.install.XXXXXXXX")
+trap 'rm -rf -- "$temp"' EXIT
+
+if [[ ! -d $dest ]]; then
+    fetch "$temp/source.tar.gz" "https://codeload.github.com/anthropics/rattle/tar.gz/$revision" "$source_hash"
+    tag="rattle-${revision:0:9}"
+    bundle="$tag-x86_64-linux"
+    fetch "$temp/compiler.tar.zst" \
+        "https://github.com/CS21B043/rattle-bench/releases/download/$tag/$bundle.tar.zst" "$archive_hash"
+
+    mkdir "$temp/dist"
+    tar -xzf "$temp/source.tar.gz" --strip-components=1 -C "$temp/dist"
+    mkdir -p "$temp/dist/rattle/build"
+    tar --zstd -xOf "$temp/compiler.tar.zst" "$bundle/rattle" > "$temp/dist/rattle/build/rattle"
+    chmod 755 "$temp/dist/rattle/build/rattle"
+
+    # Avoid the upstream twelve-thread minimum. The two large library proofs need one worker.
+    sed -i -e 's/^_PROOF_THREADS = 12$/_PROOF_THREADS = 3/' \
+        -e 's/max(threads, _PROOF_THREADS)/1 if is_large and is_library(ctx) and step == "theorem" else &/' \
+        "$temp/dist/rattle/bazel/proofs.bzl"
+    verify_toolchain "$temp/dist"
+    mv "$temp/dist" "$dest"
+else
+    verify_toolchain "$dest"
+fi
+
+bazelisk="$dest/bazelisk"
+if [[ ! -e $bazelisk ]]; then
+    if [[ -f $prefix/bin/bazelisk ]] && [[ $(sha256sum < "$prefix/bin/bazelisk") == "$bazelisk_hash  -" ]]; then
+        ln "$prefix/bin/bazelisk" "$bazelisk"
+    else
+        fetch "$temp/bazelisk" \
+            "https://github.com/bazelbuild/bazelisk/releases/download/v$bazelisk_version/bazelisk-linux-amd64" \
+            "$bazelisk_hash"
+        install -m 755 "$temp/bazelisk" "$bazelisk"
+    fi
+fi
+verify "$bazelisk_hash" "$bazelisk"
+if [[ ! -e $prefix/bin/rattle && ! -L $prefix/bin/rattle ]]; then
+    ln -s "$dest/rattle/build/rattle" "$prefix/bin/rattle"
+fi
+printf '%s\n' "$dest"
