@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+//! Two-component arithmetic for resolving almost tangent horizon crossings.
+
+use core::ops::{Add, Div, Mul, Sub};
+
+const PI_HIGH: f64 = 3.141592653589793;
+const PI_LOW: f64 = 1.2246467991473532e-16;
+const TERMS: i64 = 8;
+const HALVINGS: usize = 4;
+pub const PI: Wide = Wide { high: PI_HIGH, low: PI_LOW };
+
+#[derive(Clone, Copy)]
+pub struct Wide {
+    pub high: f64,
+    low: f64,
+}
+
+impl Wide {
+    pub fn of(high: f64) -> Self {
+        Self { high, low: 0.0 }
+    }
+
+    // Recover the printed decimal before a large time multiplier amplifies
+    // the initial rounding. The scaled integer must fit in 53 bits.
+    pub fn decimal(value: f64, scale: f64) -> Self {
+        Self::of(value.mul(scale).round()).over(scale)
+    }
+
+    // TwoSum also recovers the rounding error when the operands cancel.
+    fn sum(x: f64, y: f64) -> Self {
+        let high = x.add(y);
+        let part = high.sub(x);
+        Self { high, low: x.sub(high.sub(part)).add(y.sub(part)) }
+    }
+
+    // Products and quotients already have the larger component first.
+    fn normalize(value: f64, error: f64) -> Self {
+        let high = value.add(error);
+        Self { high, low: error.sub(high.sub(value)) }
+    }
+
+    pub fn plus(self, other: Self) -> Self {
+        let total = Self::sum(self.high, other.high);
+        Self::sum(total.high, total.low.add(self.low.add(other.low)))
+    }
+
+    pub fn times(self, other: Self) -> Self {
+        let product = self.high.mul(other.high);
+        let residual = self.high.mul_add(other.high, -product);
+        Self::normalize(product, residual.add(self.low.mul_add(other.high, self.high.mul(other.low))))
+    }
+
+    pub fn scale(self, factor: f64) -> Self {
+        self.times(Self::of(factor))
+    }
+
+    pub fn over(self, divisor: f64) -> Self {
+        let quotient = self.high.div(divisor);
+        let residual = (-quotient).mul_add(divisor, self.high).add(self.low);
+        Self::normalize(quotient, residual.div(divisor))
+    }
+
+    pub fn ratio(self, divisor: Self) -> Self {
+        let quotient = self.high.div(divisor.high);
+        let residual = self.plus(divisor.scale(-quotient));
+        Self::normalize(quotient, residual.high.div(divisor.high))
+    }
+
+    pub fn radians(self) -> Self {
+        self.times(PI.over(180.0))
+    }
+
+    // Scale the degree-16 Taylor series by 16! so all coefficients are
+    // exact integers. Recover the angle with 2 cos(2x) = (2 cos x)² - 2.
+    pub fn cosine(self) -> Self {
+        let turn = PI.scale(2.0);
+        let reduced = self.plus(turn.scale(-self.high.div(turn.high).round()));
+        let mut small = reduced;
+        for _ in 0..HALVINGS {
+            small = small.scale(0.5);
+        }
+        let negative_square = small.times(small.scale(-1.0));
+        let mut coefficient = 1.0_f64;
+        let mut polynomial = Self::of(coefficient);
+        let mut degree = f64::rounded_from(TERMS).mul(2.0);
+        for _ in 0..TERMS {
+            coefficient = coefficient.mul(degree.mul(degree.sub(1.0)));
+            polynomial = polynomial.times(negative_square).plus(Self::of(coefficient));
+            degree = degree.sub(2.0);
+        }
+        let mut twice = polynomial.over(coefficient.mul(0.5));
+        for _ in 0..HALVINGS {
+            twice = twice.times(twice).plus(Self::of(-2.0));
+        }
+        twice.scale(0.5)
+    }
+
+    pub fn sin_cos(self) -> (Self, Self) {
+        (self.plus(PI.scale(-0.5)).cosine(), self.cosine())
+    }
+}

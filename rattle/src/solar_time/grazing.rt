@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+//! Local altitude curves when an extremum is indistinguishable from the horizon.
+
+use super::{HORIZON, HorizonPoint, Method, REFINEMENT_STEPS, midpoint};
+use crate::ephemeris::{ABERRATION_ARCSECONDS, ARCSECONDS_PER_DEGREE, Epoch, precise_obliquity};
+use calendar::SECONDS_PER_DAY;
+use core::ops::{Add, Div, Mul, Sub};
+use series::{PI, Wide, precise_nutation, precise_orbit};
+
+const STEP_SECONDS: f64 = 30.0;
+const RADIUS: f64 = 4.0;
+const ABERRATION_SCALE: f64 = 10000.0;
+const HORIZON_SCALE: f64 = 100000.0;
+
+#[derive(Drop)]
+pub(super) struct Day {
+    pub(super) epoch: Epoch,
+    pub(super) delta_t: f64,
+    pub(super) latitude: f64,
+    pub(super) longitude: f64,
+}
+
+impl Day {
+    // Project the ecliptic vector onto the vertical. Round only after
+    // subtracting the horizon, where almost all leading bits can cancel.
+    fn clearance(&self, fraction: Wide) -> f64 {
+        let phase = Wide::of(self.epoch.ut).plus(fraction);
+        let century = self.epoch.precise_century(phase, self.delta_t);
+        let millennium = century.over(10.0);
+        let (longitude, latitude, radius) = precise_orbit(millennium);
+        let (nutation, tilt) = precise_nutation(century);
+        let obliquity = precise_obliquity(millennium, tilt);
+        let aberration = Wide::decimal(-ABERRATION_ARCSECONDS, ABERRATION_SCALE)
+            .over(ARCSECONDS_PER_DEGREE).ratio(radius);
+        let angle = longitude.plus(PI).plus(nutation.plus(aberration).radians());
+        let (sin_lon, cos_lon) = angle.sin_cos();
+        let (sin_lat, cos_lat) = latitude.scale(-1.0).sin_cos();
+        let (sin_tilt, cos_tilt) = obliquity.radians().sin_cos();
+        let local = self.epoch.precise_rotation(phase)
+            .plus(Wide::of(self.longitude)).plus(nutation.times(cos_tilt));
+        let (sin_sky, cos_sky) = local.radians().sin_cos();
+        let x = cos_lon.times(cos_lat);
+        let equator = sin_lon.times(cos_lat);
+        let y = equator.times(cos_tilt).plus(sin_lat.times(sin_tilt).scale(-1.0));
+        let z = equator.times(sin_tilt).plus(sin_lat.times(cos_tilt));
+        let (sin_phi, cos_phi) = Wide::of(self.latitude).radians().sin_cos();
+        let horizontal = x.times(cos_sky).plus(y.times(sin_sky));
+        let horizon = Wide::decimal(-HORIZON, HORIZON_SCALE).radians().sin_cos().0;
+        cos_phi.times(horizontal).plus(sin_phi.times(z)).plus(horizon).high
+    }
+
+    fn at(&self, center: f64, step: f64) -> f64 {
+        let offset = Wide::of(step.mul(STEP_SECONDS)).over(f64::rounded_from(SECONDS_PER_DAY));
+        self.clearance(Wide::of(center).plus(offset))
+    }
+
+    // For each pair at ±x, the mean and the divided difference are
+    // cubics in x². Eight expensive samples serve every subsequent probe.
+    fn pair(&self, center: f64, x: f64) -> (f64, f64) {
+        let before = self.at(center, -x);
+        let after = self.at(center, x);
+        (after.add(before).mul(0.5), after.sub(before).mul(0.5).div(x))
+    }
+
+    pub(super) fn curve(&self, center: f64) -> Curve {
+        let (even1, odd1) = self.pair(center, 1.0);
+        let (even2, odd2) = self.pair(center, 2.0);
+        let (even3, odd3) = self.pair(center, 3.0);
+        let (even4, odd4) = self.pair(center, RADIUS);
+        let [c0, c2, c4, c6] = cubic(even1, even2, even3, even4);
+        let [c1, c3, c5, c7] = cubic(odd1, odd2, odd3, odd4);
+        Curve { center, coefficients: [c0, c1, c2, c3, c4, c5, c6, c7] }
+    }
+}
+
+// Newton divided differences at 1, 4, 9 and 16, expanded in ascending powers.
+fn cubic(a: f64, b: f64, c: f64, d: f64) -> [f64; 4] {
+    let ab = b.sub(a).div(3.0);
+    let bc = c.sub(b).div(5.0);
+    let cd = d.sub(c).div(7.0);
+    let abc = bc.sub(ab).div(8.0);
+    let bcd = cd.sub(bc).div(12.0);
+    let last = bcd.sub(abc).div(15.0);
+    let inner = last.mul_add(-9.0, abc);
+    let constant = inner.mul_add(-4.0, ab);
+    let linear = last.mul_add(-4.0, inner);
+    [a.sub(constant), constant.sub(linear), linear.sub(last), last]
+}
+
+fn step_days() -> f64 {
+    STEP_SECONDS.div(f64::rounded_from(SECONDS_PER_DAY))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Curve {
+    center: f64,
+    coefficients: [f64; 8],
+}
+
+impl Curve {
+    fn value(&self, x: f64) -> f64 {
+        let [c0, c1, c2, c3, c4, c5, c6, c7] = self.coefficients;
+        c7.mul_add(x, c6).mul_add(x, c5).mul_add(x, c4)
+            .mul_add(x, c3).mul_add(x, c2).mul_add(x, c1).mul_add(x, c0)
+    }
+
+    fn slope(&self, x: f64) -> f64 {
+        let [_, c1, c2, c3, c4, c5, c6, c7] = self.coefficients;
+        c7.mul(7.0).mul_add(x, c6.mul(6.0)).mul_add(x, c5.mul(5.0))
+            .mul_add(x, c4.mul(4.0)).mul_add(x, c3.mul(3.0)).mul_add(x, c2.mul(2.0)).mul_add(x, c1)
+    }
+
+    pub(super) fn at_center(&self) -> f64 {
+        self.value(0.0)
+    }
+
+    pub(super) fn below(&self, fraction: f64) -> Option<bool> {
+        let x = fraction.sub(self.center).div(step_days());
+        if x.abs() <= RADIUS { Some(self.value(x) < 0.0) } else { None }
+    }
+
+    fn extremum(&self, mut lower: f64, mut upper: f64, maximum: bool) -> HorizonPoint {
+        for _ in 0..REFINEMENT_STEPS {
+            let middle = midpoint(lower, upper);
+            if (self.slope(middle) < 0.0) != maximum {
+                lower = middle;
+            } else {
+                upper = middle;
+            }
+        }
+        let x = midpoint(lower, upper);
+        HorizonPoint {
+            fraction: x.mul_add(step_days(), self.center),
+            above: self.value(x) > 0.0,
+            method: Method::Local(*self),
+        }
+    }
+
+    pub(super) fn turning_point(&self, maximum: bool) -> HorizonPoint {
+        self.extremum(-RADIUS, RADIUS, maximum)
+    }
+
+    // The inflection of the local cubic separates closely spaced extrema.
+    // If the slope keeps its sign, the two bisections meet at the split.
+    pub(super) fn close_turns(&self, maximum_first: bool) -> Option<(HorizonPoint, HorizonPoint)> {
+        let [_, _, quadratic, cubic, _, _, _, _] = self.coefficients;
+        let divisor = cubic.mul(3.0);
+        if quadratic.abs() >= RADIUS.mul(divisor.abs())
+            || (self.slope(-RADIUS) < 0.0) == maximum_first
+            || (self.slope(RADIUS) < 0.0) == maximum_first
+        {
+            return None;
+        }
+        let split = (-quadratic).div(divisor);
+        Some((
+            self.extremum(-RADIUS, split, maximum_first),
+            self.extremum(split, RADIUS, !maximum_first),
+        ))
+    }
+}

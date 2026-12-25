@@ -7,12 +7,14 @@
 
 mod earth;
 mod nutation;
+mod wide;
 
 use core::simd::num::SimdFloat;
 use core::simd::{StdFloat, f64x4};
 
-pub use earth::{latitude, longitude, radius};
-pub use nutation::{arguments, corrections};
+pub use earth::{latitude, longitude, precise_orbit, radius};
+pub use nutation::{arguments, corrections, precise_nutation};
+pub use wide::{PI, Wide};
 
 const LANES: usize = 4;
 type Column = [f64; LANES];

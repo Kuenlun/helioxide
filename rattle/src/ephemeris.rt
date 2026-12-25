@@ -5,6 +5,7 @@
 //! Angular quantities are in degrees unless the name specifies arcseconds.
 
 use core::ops::{Add, Div, Mul, Sub};
+use series::Wide;
 
 pub use series::{arguments, corrections as nutation_in_longitude_and_obliquity, radius as earth_radius_vector};
 
@@ -16,11 +17,13 @@ pub const TURN: f64 = crate::types::FULL_TURN as f64;
 pub const ARCSECONDS_PER_DEGREE: f64 = 3600.0;
 const J2000: i32 = 2451545;
 const DAYS_PER_CENTURY: i32 = 36525;
+const SIDEREAL_ORIGIN: f64 = 280.46061837;
 const SIDEREAL_DRIFT: f64 = 0.98564736629;
+const SIDEREAL_SCALE: f64 = 100000000000.0;
 const SIDEREAL_QUADRATIC: f64 = 0.000387933;
 const SIDEREAL_CUBIC_DIVISOR: f64 = 38710000.0;
 const EXACT_INTEGER_LIMIT: f64 = 4503599627370496.0;
-const ABERRATION_ARCSECONDS: f64 = 20.4898;
+pub(crate) const ABERRATION_ARCSECONDS: f64 = 20.4898;
 const MEAN_LONGITUDE_CORRECTION: f64 = 0.0057183;
 const MINUTES_PER_TURN: f64 = 1440.0;
 const MINUTES_PER_DEGREE: f64 = 4.0;
@@ -126,6 +129,25 @@ impl Epoch {
         sidereal_rotation(self.noon.sub(J2000 as f64).add(self.ut), self.ut)
     }
 
+    // Keep equation 28 at the sample instant, including the curvature that
+    // ordinary event searches approximate by the midnight derivative.
+    pub(crate) fn precise_rotation(self, phase: Wide) -> Wide {
+        let date = Wide::of(self.noon.sub(J2000 as f64)).plus(phase);
+        let century = date.over(DAYS_PER_CENTURY as f64);
+        let correction = Wide::decimal(SIDEREAL_QUADRATIC, SIDEREAL_SCALE)
+            .plus(century.over(-SIDEREAL_CUBIC_DIVISOR));
+        Wide::decimal(SIDEREAL_ORIGIN, SIDEREAL_SCALE)
+            .plus(Wide::decimal(SIDEREAL_DRIFT, SIDEREAL_SCALE).times(date))
+            .plus(phase.scale(TURN))
+            .plus(century.times(century).times(correction))
+    }
+
+    pub(crate) fn precise_century(self, phase: Wide, delta_t: f64) -> Wide {
+        let tt = Wide::of(self.noon.sub(J2000 as f64)).plus(phase)
+            .plus(Wide::of(delta_t).over(f64::rounded_from(calendar::SECONDS_PER_DAY)));
+        tt.over(DAYS_PER_CENTURY as f64)
+    }
+
     // Differentiate equation 28 at the day boundary. The rounded rate
     // in A7 can move a transit into the next millisecond.
     pub(crate) fn sidereal_rate(self) -> f64 {
@@ -155,11 +177,27 @@ pub fn geocentric_latitude(latitude: f64) -> f64
     -latitude
 }
 
+const MEAN_TILT: [f64; 11] = [
+    2.45, 5.79, 27.87, 7.12, -39.05, -249.67, -51.38, 1999.25, -1.55, -4680.93, 84381.448,
+];
+const MILLIARCSECONDS: f64 = 1000.0;
+
 pub fn mean_obliquity_of_ecliptic_arcseconds(millennium: f64) -> f64 {
     let u = millennium.div(10.0);
-    2.45_f64.mul_add(u, 5.79).mul_add(u, 27.87).mul_add(u, 7.12)
-        .mul_add(u, -39.05).mul_add(u, -249.67).mul_add(u, -51.38)
-        .mul_add(u, 1999.25).mul_add(u, -1.55).mul_add(u, -4680.93).mul_add(u, 84381.448)
+    let mut mean = 0.0_f64;
+    for coefficient in MEAN_TILT {
+        mean = mean.mul_add(u, coefficient);
+    }
+    mean
+}
+
+pub(crate) fn precise_obliquity(time: Wide, nutation: Wide) -> Wide {
+    let u = time.over(10.0);
+    let mut mean = Wide::of(0.0);
+    for coefficient in MEAN_TILT {
+        mean = mean.times(u).plus(Wide::decimal(coefficient, MILLIARCSECONDS));
+    }
+    mean.over(ARCSECONDS_PER_DEGREE).plus(nutation)
 }
 
 #[inline]
@@ -209,7 +247,7 @@ pub fn mean_sidereal_time(julian_day: f64) -> f64 {
 fn sidereal_rotation(days: f64, phase: f64) -> f64 {
     let jc = days.div(DAYS_PER_CENTURY as f64);
     let cubic = (-1.0_f64).div(SIDEREAL_CUBIC_DIVISOR).mul_add(jc, SIDEREAL_QUADRATIC);
-    let polynomial = jc.mul(jc).mul_add(cubic, 280.46061837);
+    let polynomial = jc.mul(jc).mul_add(cubic, SIDEREAL_ORIGIN);
     // The integer part of 360 degrees per day vanishes modulo a full turn.
     let rotation = TURN.mul_add(phase, polynomial);
     limit_degrees(SIDEREAL_DRIFT.mul_add(days, rotation))
