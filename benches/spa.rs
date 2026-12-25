@@ -4,11 +4,6 @@
 
 //! Median time per SPA call over a fixed set of UTC instants and observers.
 
-#![expect(
-    unused_crate_dependencies,
-    reason = "Only the library derives errors with thiserror."
-)]
-
 mod parity;
 
 use helioxide::{Observer, SolarDay, SolarPosition, SpaDateTime, SpaTimeError, Surface};

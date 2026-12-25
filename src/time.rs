@@ -4,8 +4,9 @@
 
 //! Time inputs for the SPA pipeline.
 
+use core::{error::Error, fmt};
+
 use jiff::{ZonedDateTime, civil::DateTime, tz::Offset};
-use thiserror::Error;
 
 /// IERS bound on `|DUT1| < 1 s` (leap seconds keep UT1 within this band).
 const DUT1_LIMIT_SECONDS: f64 = 1.0;
@@ -21,24 +22,46 @@ pub const MAX_ABS_DELTA_T_SECONDS: f64 = SECONDS_PER_DAY;
 pub(crate) const SECONDS_PER_DAY: f64 = 86_400.0;
 
 /// Invalid time input or unrepresentable solar event.
-#[derive(Debug, Clone, PartialEq, Error)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SpaTimeError {
     /// DUT1 is non-finite or outside the open interval (-1, 1) seconds.
-    #[error("DUT1 must lie in the open interval (-1, 1) s, got {0}")]
     Dut1OutOfRange(f64),
     /// UTC year lies outside the SPA model's supported interval.
-    #[error("UTC year {0} must lie in [-2000, 6000]")]
     YearOutOfRange(i32),
     /// Calendar label belongs to the skipped Gregorian reform dates.
-    #[error("dates 1582-10-05 through 1582-10-14 do not exist in the SPA mixed calendar")]
     GregorianReformGap,
     /// Delta T is non-finite or exceeds one day in magnitude.
-    #[error("delta T {0} s must be finite and lie in [-86400, 86400]")]
     DeltaTOutOfRange(f64),
     /// An event lies outside the bounded search interval or date range.
-    #[error("solar event is outside the representable date or search interval")]
     EventOutOfRange,
 }
+
+impl fmt::Display for SpaTimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dut1OutOfRange(value) => write!(
+                f,
+                "DUT1 must lie in the open interval (-{DUT1_LIMIT_SECONDS}, {DUT1_LIMIT_SECONDS}) s, got {value}"
+            ),
+            Self::YearOutOfRange(year) => write!(
+                f,
+                "UTC year {year} must lie in [{MIN_SPA_YEAR}, {MAX_SPA_YEAR}]"
+            ),
+            Self::GregorianReformGap => f.write_str(
+                "dates 1582-10-05 through 1582-10-14 do not exist in the SPA mixed calendar",
+            ),
+            Self::DeltaTOutOfRange(value) => write!(
+                f,
+                "delta T {value} s must be finite and lie in [-{MAX_ABS_DELTA_T_SECONDS}, {MAX_ABS_DELTA_T_SECONDS}]"
+            ),
+            Self::EventOutOfRange => {
+                f.write_str("solar event is outside the representable date or search interval")
+            }
+        }
+    }
+}
+
+impl Error for SpaTimeError {}
 
 pub(crate) fn validate_spa_time(utc: DateTime, delta_t: f64) -> Result<(), SpaTimeError> {
     let year = i32::from(utc.year());
@@ -273,6 +296,7 @@ mod tests {
         for (error, word) in [
             (SpaTimeError::Dut1OutOfRange(1.0), "DUT1"),
             (SpaTimeError::YearOutOfRange(6001), "year"),
+            (SpaTimeError::GregorianReformGap, "1582-10-05"),
             (SpaTimeError::DeltaTOutOfRange(f64::NAN), "delta T"),
             (SpaTimeError::EventOutOfRange, "event"),
         ] {
