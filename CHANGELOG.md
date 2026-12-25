@@ -5,7 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased](https://github.com/Kuenlun/helioxide/compare/v0.8.1...HEAD)
+## [Unreleased](https://github.com/Kuenlun/helioxide/compare/v0.9.0...HEAD)
+
+## [0.9.0](https://github.com/Kuenlun/helioxide/compare/v0.8.1...v0.9.0) - 2026-12-25
+
+### Added
+
+- Set horizon refraction from −1° to +1° with `Horizon::from_refraction`. Pass the same horizon to `SolarPosition` and `SolarDay` using `compute_with_horizon` or `compute_with_delta_t_and_horizon`. The setting controls sunrise, sunset and the elevation at which atmospheric correction starts. Solar noon stays fixed. ([#121](https://github.com/Kuenlun/helioxide/pull/121))
+- Use `Horizon::STANDARD` for the default refraction of 0.5667°. Read the solar centre elevation at the horizon with `Horizon::elevation` or apply the correction directly with `Horizon::atmospheric_refraction`. ([#121](https://github.com/Kuenlun/helioxide/pull/121))
+- Run `helioxide --horizon-refraction 0.7` to try a different value in degrees. ([#121](https://github.com/Kuenlun/helioxide/pull/121))
+
+### Changed
+
+- **Breaking:** The `helioxide` executable now exits with an error for unknown or extra arguments. Remove any arguments that the executable previously ignored. ([#121](https://github.com/Kuenlun/helioxide/pull/121))
 
 ## [0.8.1](https://github.com/Kuenlun/helioxide/compare/v0.8.0...v0.8.1) - 2026-12-25
 
