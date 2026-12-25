@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+use core::marker::Model;
+
+ghost { from RattleIeee.Float use Float };
+ghost { from Rattle.core.specs.Numbers.F64.Plain use is_finite };
+ghost { from native.Bool use eqb };
+ghost { from std.Bool use cond };
+
+/// A binary64 result whose exponent cannot be all ones.
+#[derive(Clone, Copy)]
+pub struct Finite {
+    value: f64,
+    ghost finite: { is_finite value ≡ true },
+}
+
+impl Model for Finite {
+    ghost Value = { Float };
+    ghost Finite = { λ value. value };
+}
+
+impl Finite {
+    #[inline]
+    pub fn checked(value: f64) -> Result<Self, SpaTimeError>
+        ensures accepts { (v : Float) → (result ≡ Ok v) ↔ ((v ≡ value) × (is_finite v ≡ true)) }
+        ensures encoding {
+            result ≡ cond (eqb (specs.exponent value) specs.exponent_mask)
+                (Err types.types-SpaTimeError.NonFiniteResult) (Ok value)
+        }
+        ensures bits { (v : Float) → result ≡ Ok v → specs.to_bits v ≡ specs.to_bits value }
+    {
+        if value.is_finite() {
+            Ok(Self { value })
+        } else {
+            Err(SpaTimeError::NonFiniteResult)
+        }
+    }
+
+    #[inline]
+    pub fn get(self) -> f64
+        ensures value { (result ≡ self) × (is_finite result ≡ true) }
+        ensures encoding { specs.exponent result ≢ specs.exponent_mask }
+    {
+        self.value
+    }
+
+    #[inline]
+    pub(crate) fn in_domain(value: f64, valid: bool) -> Result<Self, SpaTimeError>
+        ensures {
+            (v : _) → (result ≡ Ok v) ↔ ((v ≡ value) × (is_finite v ≡ true) × (valid ≡ true))
+        }
+    {
+        let finite = Self::checked(value)?;
+        if valid { Ok(finite) } else { Err(SpaTimeError::CoordinateOutOfRange) }
+    }
+
+    #[inline]
+    pub(crate) fn direction(value: f64) -> Result<Self, SpaTimeError>
+        ensures { (v : _) → result ≡ Ok v → (v ≡ value) × specs.Direction v }
+    {
+        Self::in_domain(value, value >= 0.0 && value < FULL_TURN as f64)
+    }
+
+    #[inline]
+    pub(crate) fn latitude(value: f64) -> Result<Self, SpaTimeError>
+        ensures { (v : _) → result ≡ Ok v → (v ≡ value) × specs.Latitude v }
+    {
+        Self::in_domain(value, value.abs() <= RIGHT_ANGLE as f64)
+    }
+
+    #[inline]
+    pub(crate) fn rotation(value: f64) -> Result<Self, SpaTimeError>
+        ensures { (v : _) → result ≡ Ok v → (v ≡ value) × specs.Rotation v }
+    {
+        Self::in_domain(value, value.abs() <= HALF_TURN as f64)
+    }
+
+    #[inline]
+    pub(crate) fn inclination(value: f64) -> Result<Self, SpaTimeError>
+        ensures { (v : _) → result ≡ Ok v → (v ≡ value) × specs.Slope v }
+    {
+        Self::in_domain(value, value >= 0.0 && value <= HALF_TURN as f64)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum SpaTimeError {
+    Dut1OutOfRange,
+    YearOutOfRange,
+    GregorianReformGap,
+    InvalidDateTime,
+    InvalidTimeZone,
+    DeltaTOutOfRange,
+    EventOutOfRange,
+    CoordinateOutOfRange,
+    NonFiniteResult,
+}
+
+#[derive(Clone, Copy)]
+pub enum ObserverError {
+    InvalidLatitude,
+    InvalidLongitude,
+    InvalidElevation,
+    InvalidPressure,
+    InvalidTemperature,
+}
+
+// Integer limits make the same values available to executable code and contracts.
+const RIGHT_ANGLE: i32 = 90;
+const HALF_TURN: i32 = 2 * RIGHT_ANGLE;
+pub(crate) const FULL_TURN: i32 = 2 * HALF_TURN;
+const MAX_PRESSURE: i32 = 5000;
+const MAX_TEMPERATURE: i32 = 6000;
+const TEMPERATURE_FLOOR: i32 = -273;
+
+/// Latitude north and longitude east in degrees, height in metres, pressure in mbar, temperature in °C.
+#[derive(Clone, Copy)]
+pub struct Observer {
+    latitude: f64,
+    longitude: f64,
+    elevation: f64,
+    pressure: f64,
+    temperature: f64,
+    ghost valid: { specs.ValidObserver latitude longitude elevation pressure temperature },
+}
+
+impl Observer {
+    pub const REFERENCE_PRESSURE_MILLIBARS: f64 = 1010.0;
+    pub const REFERENCE_TEMPERATURE_CELSIUS: f64 = 10.0;
+    pub const ISA_PRESSURE_MILLIBARS: f64 = 1013.25;
+    pub const ISA_TEMPERATURE_CELSIUS: f64 = 15.0;
+    pub const TEMPERATURE_FLOOR_CELSIUS_EXCLUSIVE: f64 = TEMPERATURE_FLOOR as f64;
+    pub const MAX_PRESSURE_MILLIBARS: f64 = MAX_PRESSURE as f64;
+    pub const MAX_TEMPERATURE_CELSIUS: f64 = MAX_TEMPERATURE as f64;
+
+    pub fn try_new(
+        latitude: f64, longitude: f64, elevation: f64, pressure: f64, temperature: f64,
+    ) -> Result<Self, ObserverError>
+        ensures {
+            (v : types.types-Observer) → (result ≡ Ok v) ↔
+              ((v ≡ record {
+                latitude = latitude; longitude = longitude; elevation = elevation;
+                pressure = pressure; temperature = temperature;
+              }) × specs.ValidObserver latitude longitude elevation pressure temperature)
+        }
+    {
+        if !(latitude.abs() <= RIGHT_ANGLE as f64) {
+            return Err(ObserverError::InvalidLatitude);
+        }
+        if !(longitude.abs() <= HALF_TURN as f64) {
+            return Err(ObserverError::InvalidLongitude);
+        }
+        if !elevation.is_finite() {
+            return Err(ObserverError::InvalidElevation);
+        }
+        if !(pressure >= 0.0 && pressure <= Self::MAX_PRESSURE_MILLIBARS) {
+            return Err(ObserverError::InvalidPressure);
+        }
+        if !(temperature > Self::TEMPERATURE_FLOOR_CELSIUS_EXCLUSIVE
+            && temperature <= Self::MAX_TEMPERATURE_CELSIUS) {
+            return Err(ObserverError::InvalidTemperature);
+        }
+        Ok(Self { latitude, longitude, elevation, pressure, temperature })
+    }
+
+    pub fn try_with_reference_atmosphere(
+        latitude: f64, longitude: f64, elevation: f64,
+    ) -> Result<Self, ObserverError> {
+        Self::try_new(latitude, longitude, elevation,
+            Self::REFERENCE_PRESSURE_MILLIBARS, Self::REFERENCE_TEMPERATURE_CELSIUS)
+    }
+
+    pub fn try_at_sea_level_isa(latitude: f64, longitude: f64) -> Result<Self, ObserverError> {
+        Self::try_new(latitude, longitude, 0.0, Self::ISA_PRESSURE_MILLIBARS, Self::ISA_TEMPERATURE_CELSIUS)
+    }
+
+    #[inline]
+    pub fn latitude(self) -> f64
+        ensures { (result ≡ self.latitude) × specs.Latitude result }
+    {
+        self.latitude
+    }
+
+    #[inline]
+    pub fn longitude(self) -> f64
+        ensures { (result ≡ self.longitude) × specs.Rotation result }
+    {
+        self.longitude
+    }
+
+    #[inline]
+    pub fn elevation(self) -> f64
+        ensures { (result ≡ self.elevation) × (is_finite result ≡ true) }
+    {
+        self.elevation
+    }
+
+    #[inline]
+    pub fn pressure(self) -> f64
+        ensures { (result ≡ self.pressure) × specs.Pressure result }
+    {
+        self.pressure
+    }
+
+    #[inline]
+    pub fn temperature(self) -> f64
+        ensures { (result ≡ self.temperature) × specs.Temperature result }
+    {
+        self.temperature
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum SurfaceError {
+    InvalidSlope,
+    InvalidAzimuthRotation,
+}
+
+/// Slope from horizontal and azimuth rotation west of south, both in degrees.
+#[derive(Clone, Copy)]
+pub struct Surface {
+    slope: f64,
+    azimuth_rotation: f64,
+    ghost valid: { specs.ValidSurface slope azimuth_rotation },
+}
+
+impl Surface {
+    pub fn try_new(slope: f64, azimuth_rotation: f64) -> Result<Self, SurfaceError>
+        ensures {
+            (v : types.types-Surface) → (result ≡ Ok v) ↔
+              ((v ≡ record { slope = slope; azimuth_rotation = azimuth_rotation })
+               × specs.ValidSurface slope azimuth_rotation)
+        }
+    {
+        if !(slope >= 0.0 && slope <= HALF_TURN as f64) {
+            return Err(SurfaceError::InvalidSlope);
+        }
+        if !(azimuth_rotation.abs() <= HALF_TURN as f64) {
+            return Err(SurfaceError::InvalidAzimuthRotation);
+        }
+        Ok(Self { slope, azimuth_rotation })
+    }
+
+    pub fn horizontal() -> Self {
+        Self { slope: 0.0, azimuth_rotation: 0.0 }
+    }
+
+    #[inline]
+    pub fn slope(self) -> f64
+        ensures { (result ≡ self.slope) × specs.Slope result }
+    {
+        self.slope
+    }
+
+    #[inline]
+    pub fn azimuth_rotation(self) -> f64
+        ensures { (result ≡ self.azimuth_rotation) × specs.Rotation result }
+    {
+        self.azimuth_rotation
+    }
+}

@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+//! Time scales, nutation and solar coordinates at the centre of the Earth.
+//! Angular quantities are in degrees unless the name specifies arcseconds.
+
+use core::ops::{Add, Div, Mul, Sub};
+
+pub use series::{arguments, corrections as nutation_in_longitude_and_obliquity, radius as earth_radius_vector};
+
+ghost { from Rattle.core.specs.Numbers.F64.Operators use IsSum, IsDifference, IsQuotient, IsNegation };
+ghost { from Rattle.core.specs.Numbers.F64 use rounded };
+ghost { from RattleIeee.Float use binary64 };
+
+pub const TURN: f64 = crate::types::FULL_TURN as f64;
+pub const ARCSECONDS_PER_DEGREE: f64 = 3600.0;
+const J2000: i32 = 2451545;
+const DAYS_PER_CENTURY: i32 = 36525;
+const SIDEREAL_DRIFT: f64 = 0.98564736629;
+const SIDEREAL_QUADRATIC: f64 = 0.000387933;
+const SIDEREAL_CUBIC_DIVISOR: f64 = 38710000.0;
+const EXACT_INTEGER_LIMIT: f64 = 4503599627370496.0;
+const ABERRATION_ARCSECONDS: f64 = 20.4898;
+const MEAN_LONGITUDE_CORRECTION: f64 = 0.0057183;
+const MINUTES_PER_TURN: f64 = 1440.0;
+const MINUTES_PER_DEGREE: f64 = 4.0;
+pub const EQUATION_LIMIT_MINUTES: f64 = 20.0;
+
+#[inline(never)]
+fn large_remainder(angle: f64) -> f64 {
+    angle.rem_euclid(TURN)
+}
+
+#[inline(always)]
+pub fn limit_degrees(angle: f64) -> f64 {
+    let remainder = if angle.abs() <= EXACT_INTEGER_LIMIT {
+        angle.mul(1.0_f64.div(TURN)).floor().mul_add(-TURN, angle)
+    } else {
+        large_remainder(angle)
+    };
+    let positive = if remainder < 0.0 { remainder.add(TURN) } else { remainder };
+    if positive >= TURN { 0.0 } else { positive }
+}
+
+/// Principal hour angle in (-180, 180].
+#[inline]
+pub fn signed_angle(angle: f64) -> f64 {
+    let wrapped = limit_degrees(angle);
+    if wrapped > 180.0 { wrapped.sub(TURN) } else { wrapped }
+}
+
+#[inline]
+pub(crate) fn unit(value: f64) -> f64 {
+    if value > 1.0 { 1.0 } else if value < -1.0 { -1.0 } else { value }
+}
+
+#[inline]
+pub fn julian_ephemeris_day(julian_day: f64, delta_t_seconds: f64) -> f64
+    ensures { specs.Terrestrial julian_day delta_t_seconds result }
+{
+    julian_day.add(delta_t_seconds.div(f64::rounded_from(calendar::SECONDS_PER_DAY)))
+}
+
+#[inline]
+pub fn julian_century(julian_day: f64) -> f64
+    ensures {
+        (days : _) × IsDifference binary64 julian_day (rounded types.ephemeris-J2000) days ×
+        IsQuotient binary64 days (rounded types.ephemeris-DAYS_PER_CENTURY) result
+    }
+{
+    julian_day.sub(J2000 as f64).div(DAYS_PER_CENTURY as f64)
+}
+
+#[inline]
+pub fn julian_ephemeris_millennium(century: f64) -> f64
+    ensures { IsQuotient binary64 century (rounded (pos 10)) result }
+{
+    century.div(10.0)
+}
+
+/// Keep the fast diurnal rotation separate from the integer Julian day.
+#[derive(Clone, Copy)]
+pub(crate) struct Epoch {
+    noon: f64,
+    pub(crate) ut: f64,
+    tt: f64,
+}
+
+impl Epoch {
+    pub(crate) fn new(parts: (f64, f64), delta_t: f64) -> Self
+        ensures { (result.noon ≡ parts.0) × (result.ut ≡ parts.1) × specs.Terrestrial parts.1 delta_t result.tt }
+    {
+        let (noon, ut) = parts;
+        Self { noon, ut, tt: julian_ephemeris_day(ut, delta_t) }
+    }
+
+    pub(crate) fn day(self) -> f64
+        ensures { IsSum binary64 self.noon self.ut result }
+    {
+        self.noon.add(self.ut)
+    }
+
+    pub(crate) fn ephemeris_day(self) -> f64
+        ensures { IsSum binary64 self.noon self.tt result }
+    {
+        self.noon.add(self.tt)
+    }
+
+    pub(crate) fn century(self) -> f64
+        ensures { specs.Century self.noon self.ut result }
+    {
+        self.noon.sub(J2000 as f64).add(self.ut).div(DAYS_PER_CENTURY as f64)
+    }
+
+    pub(crate) fn ephemeris_century(self, offset_days: f64) -> f64
+        ensures { specs.SampleCentury self.noon self.tt offset_days result }
+    {
+        self.noon.sub(J2000 as f64).add(self.tt.add(offset_days)).div(DAYS_PER_CENTURY as f64)
+    }
+
+    pub(crate) fn mean_sidereal_time(self) -> f64 {
+        sidereal_rotation(self.noon.sub(J2000 as f64).add(self.ut), self.ut)
+    }
+
+    // Differentiate equation 28 at the day boundary. The rounded rate
+    // in A7 can move a transit into the next millisecond.
+    pub(crate) fn sidereal_rate(self) -> f64 {
+        let jc = self.century();
+        let slope = (-3.0_f64).div(SIDEREAL_CUBIC_DIVISOR).mul_add(jc, SIDEREAL_QUADRATIC.mul(2.0));
+        jc.div(DAYS_PER_CENTURY as f64).mul_add(slope, TURN.add(SIDEREAL_DRIFT))
+    }
+}
+
+pub fn earth_heliocentric_longitude(millennium: f64) -> f64 {
+    limit_degrees(series::longitude(millennium).to_degrees())
+}
+
+pub fn earth_heliocentric_latitude(millennium: f64) -> f64 {
+    series::latitude(millennium).to_degrees()
+}
+
+#[inline]
+pub fn geocentric_longitude(longitude: f64) -> f64 {
+    limit_degrees(longitude.add(180.0))
+}
+
+#[inline]
+pub fn geocentric_latitude(latitude: f64) -> f64
+    ensures { IsNegation latitude result }
+{
+    -latitude
+}
+
+pub fn mean_obliquity_of_ecliptic_arcseconds(millennium: f64) -> f64 {
+    let u = millennium.div(10.0);
+    2.45_f64.mul_add(u, 5.79).mul_add(u, 27.87).mul_add(u, 7.12)
+        .mul_add(u, -39.05).mul_add(u, -249.67).mul_add(u, -51.38)
+        .mul_add(u, 1999.25).mul_add(u, -1.55).mul_add(u, -4680.93).mul_add(u, 84381.448)
+}
+
+#[inline]
+fn corrected_obliquity(mean_arcseconds: f64, nutation: f64) -> f64
+    ensures { specs.Obliquity mean_arcseconds nutation result }
+{
+    mean_arcseconds.div(ARCSECONDS_PER_DEGREE).add(nutation)
+}
+
+pub fn true_obliquity_of_ecliptic(millennium: f64, nutation: f64) -> f64 {
+    corrected_obliquity(mean_obliquity_of_ecliptic_arcseconds(millennium), nutation)
+}
+
+#[inline]
+pub fn aberration_correction(radius: f64) -> f64
+    ensures { specs.DistanceCorrection specs.aberration radius result }
+{
+    (-ABERRATION_ARCSECONDS).div(ARCSECONDS_PER_DEGREE.mul(radius))
+}
+
+#[inline]
+pub fn apparent_sun_longitude(geocentric: f64, nutation: f64, aberration: f64) -> f64
+    ensures { specs.Apparent geocentric nutation aberration result }
+{
+    geocentric.add(nutation).add(aberration)
+}
+
+/// Geocentric right ascension and declination from one ecliptic rotation.
+pub fn equatorial(apparent_longitude: f64, latitude: f64, obliquity: f64) -> (f64, f64) {
+    let (sin_lon, cos_lon) = apparent_longitude.to_radians().sin_cos();
+    let (sin_lat, cos_lat) = latitude.to_radians().sin_cos();
+    let (sin_eps, cos_eps) = obliquity.to_radians().sin_cos();
+    let east = sin_lon.mul(cos_lat).mul_add(cos_eps, -sin_lat.mul(sin_eps));
+    let north = cos_lat.mul(sin_eps).mul_add(sin_lon, sin_lat.mul(cos_eps));
+    let ascension = east.atan2(cos_lon.mul(cos_lat)).to_degrees();
+    (limit_degrees(ascension), unit(north).asin().to_degrees())
+}
+
+pub fn mean_sidereal_time(julian_day: f64) -> f64 {
+    sidereal_rotation(julian_day.sub(J2000 as f64), julian_day.fract())
+}
+
+fn sidereal_rotation(days: f64, phase: f64) -> f64 {
+    let jc = days.div(DAYS_PER_CENTURY as f64);
+    let cubic = (-1.0_f64).div(SIDEREAL_CUBIC_DIVISOR).mul_add(jc, SIDEREAL_QUADRATIC);
+    let polynomial = jc.mul(jc).mul_add(cubic, 280.46061837);
+    // The integer part of 360 degrees per day vanishes modulo a full turn.
+    let rotation = TURN.mul_add(phase, polynomial);
+    limit_degrees(SIDEREAL_DRIFT.mul_add(days, rotation))
+}
+
+pub fn apparent_sidereal_time(mean: f64, nutation: f64, obliquity: f64) -> f64 {
+    nutation.mul_add(obliquity.to_radians().cos(), mean)
+}
+
+pub fn sun_mean_longitude(t: f64) -> f64 {
+    let raw = (-1.0_f64).div(2000000.0).mul_add(t, (-1.0_f64).div(15300.0))
+        .mul_add(t, 1.0_f64.div(49931.0)).mul_add(t, 0.03032028)
+        .mul_add(t, 360007.6982779).mul_add(t, 280.4664567);
+    limit_degrees(raw)
+}
+
+/// Difference between apparent and mean solar time in minutes.
+pub fn equation_of_time(mean: f64, ascension: f64, nutation: f64, obliquity: f64) -> f64 {
+    let correction = nutation.mul_add(obliquity.to_radians().cos(), -MEAN_LONGITUDE_CORRECTION);
+    let minutes = mean.sub(ascension).add(correction).mul(MINUTES_PER_DEGREE);
+    if minutes.abs() > EQUATION_LIMIT_MINUTES { minutes.sub(MINUTES_PER_TURN.copysign(minutes)) } else { minutes }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Ephemeris {
+    pub longitude: f64,
+    pub geocentric_longitude: f64,
+    pub latitude: f64,
+    pub radius: f64,
+    pub nutation_longitude: f64,
+    pub nutation_obliquity: f64,
+    pub mean_obliquity: f64,
+    pub true_obliquity: f64,
+    pub aberration: f64,
+    pub apparent_longitude: f64,
+    pub right_ascension: f64,
+    pub declination: f64,
+}
+
+impl Ephemeris {
+    pub fn at(century: f64) -> Self
+        ensures {
+            specs.Obliquity result.mean_obliquity result.nutation_obliquity result.true_obliquity ×
+            specs.DistanceCorrection specs.aberration result.radius result.aberration ×
+            specs.Apparent result.geocentric_longitude result.nutation_longitude result.aberration result.apparent_longitude
+        }
+    {
+        let t = julian_ephemeris_millennium(century);
+        let longitude = earth_heliocentric_longitude(t);
+        let latitude = earth_heliocentric_latitude(t);
+        let radius = earth_radius_vector(t);
+        let (nutation_longitude, nutation_obliquity) = nutation_in_longitude_and_obliquity(century);
+        let mean_obliquity = mean_obliquity_of_ecliptic_arcseconds(t);
+        let true_obliquity = corrected_obliquity(mean_obliquity, nutation_obliquity);
+        let aberration = aberration_correction(radius);
+        let geocentric = geocentric_longitude(longitude);
+        let apparent_longitude = apparent_sun_longitude(geocentric, nutation_longitude, aberration);
+        let (right_ascension, declination) = equatorial(apparent_longitude, geocentric_latitude(latitude), true_obliquity);
+        Self {
+            longitude, geocentric_longitude: geocentric, latitude, radius, nutation_longitude, nutation_obliquity,
+            mean_obliquity, true_obliquity, aberration, apparent_longitude, right_ascension, declination,
+        }
+    }
+}

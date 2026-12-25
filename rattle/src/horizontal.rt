@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+//! Parallax, atmospheric refraction and panel incidence, with angles in degrees.
+
+use crate::Observer;
+use crate::ephemeris::{ARCSECONDS_PER_DEGREE, limit_degrees};
+use core::ops::{Add, Div, Mul, Sub};
+
+ghost { from Rattle.core.specs.Numbers.F64.Operators use IsSum, IsDifference };
+ghost { from Rattle.core.specs.Numbers.F64 use rounded };
+ghost { from RattleIeee.Float use binary64 };
+
+pub const SUN_ELEVATION_AT_HORIZON_DEGREES: f64 = -0.83337;
+const POLAR_RADIUS_FACTOR: f64 = 0.99664719;
+const EQUATORIAL_RADIUS_METRES: f64 = 6378140.0;
+const SOLAR_PARALLAX_ARCSECONDS: f64 = 8.794;
+
+#[derive(Clone, Copy)]
+pub struct TopocentricEquatorialCoordinates {
+    pub right_ascension: f64,
+    pub declination: f64,
+    pub parallax_in_right_ascension: f64,
+}
+
+#[inline]
+pub fn observer_local_hour_angle(sidereal: f64, longitude: f64, right_ascension: f64) -> f64 {
+    limit_degrees(sidereal.add(longitude).sub(right_ascension))
+}
+
+#[inline]
+pub fn equatorial_horizontal_parallax(radius: f64) -> f64
+    ensures { specs.DistanceCorrection specs.parallax radius result }
+{
+    SOLAR_PARALLAX_ARCSECONDS.div(ARCSECONDS_PER_DEGREE.mul(radius))
+}
+
+pub fn topocentric_equatorial_coordinates(
+    ascension: f64, declination: f64, hour_angle: f64, parallax: f64, latitude: f64, elevation: f64,
+) -> TopocentricEquatorialCoordinates
+    ensures { IsSum binary64 ascension result.parallax_in_right_ascension result.right_ascension }
+{
+    let (sin_phi, cos_phi) = latitude.to_radians().sin_cos();
+    let polar = POLAR_RADIUS_FACTOR.mul(sin_phi);
+    let norm = polar.hypot(cos_phi);
+    let height = elevation.div(EQUATORIAL_RADIUS_METRES);
+    let x = height.mul_add(cos_phi, cos_phi.div(norm));
+    let y = height.mul_add(sin_phi, POLAR_RADIUS_FACTOR.mul(polar.div(norm)));
+    let (sin_h, cos_h) = hour_angle.to_radians().sin_cos();
+    let (sin_delta, cos_delta) = declination.to_radians().sin_cos();
+    let sin_xi = parallax.to_radians().sin();
+    let displacement = -x.mul(sin_xi);
+    let radial = displacement.mul_add(cos_h, cos_delta);
+    let east = displacement.mul(sin_h);
+    let north = (-y).mul_add(sin_xi, sin_delta);
+    let offset = east.atan2(radial).to_degrees();
+    // The projected radius stays nonnegative even beyond the Sun.
+    TopocentricEquatorialCoordinates {
+        right_ascension: ascension.add(offset),
+        declination: north.atan2(radial.hypot(east)).to_degrees(),
+        parallax_in_right_ascension: offset,
+    }
+}
+
+#[inline]
+pub fn topocentric_local_hour_angle(hour_angle: f64, parallax_in_right_ascension: f64) -> f64
+    ensures { IsDifference binary64 hour_angle parallax_in_right_ascension result }
+{
+    hour_angle.sub(parallax_in_right_ascension)
+}
+
+/// A unit direction in the frame of the local vertical or a surface normal.
+#[derive(Clone, Copy)]
+pub(crate) struct Projection {
+    along: f64,
+    meridian: f64,
+    west: f64,
+}
+
+impl Projection {
+    fn rotate(axis: (f64, f64), ray: (f64, f64), angle: f64) -> Self {
+        let (axis_height, axis_radius) = axis;
+        let (height, radius) = ray;
+        let (sine, cosine) = angle.to_radians().sin_cos();
+        let forward = radius.mul(cosine);
+        Self {
+            along: forward.mul_add(axis_radius, height.mul(axis_height)),
+            meridian: forward.mul_add(axis_height, -height.mul(axis_radius)),
+            west: radius.mul(sine),
+        }
+    }
+
+    pub(crate) fn horizontal(latitude: f64, declination: f64, hour_angle: f64) -> Self {
+        Self::rotate(latitude.to_radians().sin_cos(), declination.to_radians().sin_cos(), hour_angle)
+    }
+
+    fn transverse(self) -> f64 {
+        self.meridian.hypot(self.west)
+    }
+
+    pub(crate) fn elevation(self) -> f64 {
+        self.along.atan2(self.transverse()).to_degrees()
+    }
+
+    pub(crate) fn azimuth(self) -> f64 {
+        limit_degrees(self.west.atan2(self.meridian).to_degrees())
+    }
+}
+
+pub fn topocentric_elevation_without_refraction(latitude: f64, declination: f64, hour_angle: f64) -> f64 {
+    Projection::horizontal(latitude, declination, hour_angle).elevation()
+}
+
+pub fn atmospheric_refraction(elevation: f64, pressure: f64, temperature: f64) -> f64 {
+    if elevation < SUN_ELEVATION_AT_HORIZON_DEGREES {
+        return 0.0;
+    }
+    let pressure_ratio = pressure.div(Observer::REFERENCE_PRESSURE_MILLIBARS);
+    let zero = Observer::TEMPERATURE_FLOOR_CELSIUS_EXCLUSIVE;
+    let temperature_ratio = Observer::REFERENCE_TEMPERATURE_CELSIUS.sub(zero).div(temperature.sub(zero));
+    let angle = elevation.add(10.3_f64.div(elevation.add(5.11)));
+    pressure_ratio.mul(temperature_ratio).mul(1.02).div(60.0_f64.mul(angle.to_radians().tan()))
+}
+
+#[inline]
+pub fn topocentric_elevation_corrected(elevation: f64, refraction: f64) -> f64
+    ensures { IsSum binary64 elevation refraction result }
+{
+    elevation.add(refraction)
+}
+
+#[inline]
+pub fn topocentric_zenith_angle(elevation: f64, refraction: f64) -> f64
+    ensures { (c : _) × IsSum binary64 elevation refraction c × IsDifference binary64 (rounded types.types-RIGHT_ANGLE) c result }
+{
+    zenith_from_elevation(topocentric_elevation_corrected(elevation, refraction))
+}
+
+#[inline]
+pub(crate) fn zenith_from_elevation(corrected: f64) -> f64
+    ensures { IsDifference binary64 (rounded types.types-RIGHT_ANGLE) corrected result }
+{
+    90.0_f64.sub(corrected)
+}
+
+pub fn astronomers_azimuth(hour_angle: f64, latitude: f64, declination: f64) -> f64 {
+    Projection::horizontal(latitude, declination, hour_angle).azimuth()
+}
+
+#[inline]
+pub fn topocentric_azimuth_angle(azimuth: f64) -> f64 {
+    limit_degrees(azimuth.add(180.0))
+}
+
+pub fn surface_incidence_angle(zenith: f64, azimuth: f64, slope: f64, rotation: f64) -> f64 {
+    let (sin_theta, cos_theta) = zenith.to_radians().sin_cos();
+    let (sin_omega, cos_omega) = slope.to_radians().sin_cos();
+    // Both angles are measured from the vertical.
+    let ray = Projection::rotate((cos_omega, sin_omega), (cos_theta, sin_theta), azimuth.sub(rotation));
+    ray.transverse().atan2(ray.along).to_degrees()
+}

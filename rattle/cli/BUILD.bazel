@@ -1,0 +1,3 @@
+load("//:program.bzl", "solar_program")
+
+solar_program(name = "sun")

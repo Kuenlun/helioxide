@@ -1,0 +1,139 @@
+-- SPDX-License-Identifier: MIT OR Apache-2.0
+-- Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+from RattleGenerated.Prelude use ThisTarget
+mod specs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, ℕ, ◌/◌, ◌^◌
+from Rattle.helioxide.types use
+    types-RIGHT_ANGLE, types-HALF_TURN, types-FULL_TURN, types-MAX_PRESSURE, types-MAX_TEMPERATURE,
+    types-TEMPERATURE_FLOOR, position-SolarPosition, solar_time-SolarDay,
+    ephemeris-J2000, ephemeris-DAYS_PER_CENTURY
+from RattleGenerated.Prelude use Some, pos, ℤ, ◌*ℤ◌
+use Rattle.calendar.specs as civil
+from Rattle.calendar.types use DateTime, NANOS_PER_SECOND, SECONDS_PER_DAY
+from Rattle.core.specs.Numbers.F64 use abs, forget_nan_bits, rounded, zero
+from Rattle.core.specs.Numbers.F64.Operators use IsProduct, IsSum, IsDifference, IsQuotient, IsNegation
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed
+from RattleIeee.Arithmetic use ties_away, to_whole, div
+pub from Rattle.core.specs.Numbers.F64 use to_bits
+from Rattle.core.specs.Numbers.F64.Plain use is_finite
+from RattleIeee.Compare use le, lt
+from RattleIeee.Float use Float, binary64, neg
+from std.Bool use true
+from std.Path use ◌≡◌
+
+-- Binary64 stores the eleven exponent bits directly above the 52 fraction bits.
+abbrev pub exponent_mask : ℕ
+exponent_mask = 2047
+
+abbrev pub exponent : Float → ℕ
+exponent x = bit_and (to_bits x / 2 ^ 52) exponent_mask
+
+abbrev pub Latitude : Float → Type 0
+Latitude x = le (abs x) (rounded types-RIGHT_ANGLE) ≡ true
+
+abbrev pub Rotation : Float → Type 0
+Rotation x = le (abs x) (rounded types-HALF_TURN) ≡ true
+
+abbrev pub Pressure : Float → Type 0
+Pressure x = (le zero x ≡ true) × (le x (rounded types-MAX_PRESSURE) ≡ true)
+
+abbrev pub Temperature : Float → Type 0
+Temperature x = (lt (rounded types-TEMPERATURE_FLOOR) x ≡ true) × (le x (rounded types-MAX_TEMPERATURE) ≡ true)
+
+abbrev pub Slope : Float → Type 0
+Slope x = (le zero x ≡ true) × (le x (rounded types-HALF_TURN) ≡ true)
+
+abbrev pub Direction : Float → Type 0
+Direction x = (le zero x ≡ true) × (lt x (rounded types-FULL_TURN) ≡ true)
+
+-- Specify each rounding before the fractional day meets the large day number.
+abbrev pub Terrestrial : Float → Float → Float → Type 0
+Terrestrial base delta_t tt =
+    (shift : Float) × IsQuotient binary64 delta_t (rounded SECONDS_PER_DAY) shift ×
+    IsSum binary64 base shift tt
+
+abbrev pub Century : Float → Float → Float → Type 0
+Century noon phase t =
+    (relative : Float) × (days : Float) ×
+    IsDifference binary64 noon (rounded ephemeris-J2000) relative ×
+    IsSum binary64 relative phase days ×
+    IsQuotient binary64 days (rounded ephemeris-DAYS_PER_CENTURY) t
+
+abbrev pub SampleCentury : Float → Float → Float → Float → Type 0
+SampleCentury noon tt offset t =
+    (phase : Float) × IsSum binary64 tt offset phase × Century noon phase t
+
+abbrev pub Epoch : DateTime → Float → Float → position-SolarPosition Float → Type 0
+Epoch utc dut1 delta_t p =
+    (noon : Float) × (ut : Float) × (tt : Float) ×
+    civil.CivilParts utc dut1 noon ut × Terrestrial ut delta_t tt ×
+    IsSum binary64 noon ut p.julian_day × IsSum binary64 noon tt p.julian_ephemeris_day ×
+    Century noon ut p.julian_century × SampleCentury noon tt zero p.julian_ephemeris_century ×
+    IsQuotient binary64 p.julian_ephemeris_century (rounded (pos 10)) p.julian_ephemeris_millennium
+
+-- SPA specifies these constants in decimal arcseconds. Round them once,
+-- then round the product in the denominator before dividing.
+abbrev pub aberration : Float
+aberration = neg (div binary64 (rounded (pos 204898)) (rounded (pos 10000)))
+
+abbrev pub parallax : Float
+parallax = div binary64 (rounded (pos 8794)) (rounded (pos 1000))
+
+abbrev pub DistanceCorrection : Float → Float → Float → Type 0
+DistanceCorrection coefficient radius angle =
+    (scale : Float) × IsProduct binary64 (rounded (pos 3600)) radius scale ×
+    IsQuotient binary64 coefficient scale angle
+
+abbrev pub Obliquity : Float → Float → Float → Type 0
+Obliquity arcseconds nutation angle =
+    (degrees : Float) × IsQuotient binary64 arcseconds (rounded (pos 3600)) degrees ×
+    IsSum binary64 degrees nutation angle
+
+abbrev pub Apparent : Float → Float → Float → Float → Type 0
+Apparent longitude nutation aberration angle =
+    (corrected : Float) × IsSum binary64 longitude nutation corrected ×
+    IsSum binary64 corrected aberration angle
+
+abbrev pub Corrections : position-SolarPosition Float → Type 0
+Corrections p =
+    IsNegation p.earth_heliocentric_latitude p.geocentric_latitude ×
+    Obliquity p.mean_obliquity_arcseconds p.nutation_in_obliquity p.true_obliquity ×
+    DistanceCorrection aberration p.earth_radius_vector p.aberration_correction ×
+    DistanceCorrection parallax p.earth_radius_vector p.equatorial_horizontal_parallax ×
+    Apparent p.geocentric_longitude p.nutation_in_longitude p.aberration_correction p.apparent_sun_longitude ×
+    IsSum binary64 p.geocentric_right_ascension p.parallax_in_right_ascension p.topocentric_right_ascension ×
+    IsDifference binary64 p.observer_local_hour_angle p.parallax_in_right_ascension p.topocentric_local_hour_angle ×
+    IsSum binary64 p.topocentric_elevation_unrefracted p.atmospheric_refraction p.topocentric_elevation_corrected ×
+    IsDifference binary64 (rounded types-RIGHT_ANGLE) p.topocentric_elevation_corrected p.topocentric_zenith
+
+abbrev pub Coordinates : position-SolarPosition Float → Type 0
+Coordinates p =
+    Direction p.earth_heliocentric_longitude × Latitude p.earth_heliocentric_latitude ×
+    (lt zero p.earth_radius_vector ≡ true) × Direction p.geocentric_longitude ×
+    Latitude p.geocentric_latitude × Direction p.mean_sidereal_time ×
+    Direction p.geocentric_right_ascension × Latitude p.geocentric_declination ×
+    Direction p.observer_local_hour_angle × Rotation p.parallax_in_right_ascension ×
+    Latitude p.topocentric_declination × Latitude p.topocentric_elevation_unrefracted ×
+    Direction p.astronomers_azimuth × Rotation p.astronomers_azimuth_signed × Direction p.topocentric_azimuth
+
+abbrev pub Elapsed : Float → ℤ → Type 0
+Elapsed fraction ticks =
+    (scaled : Float) × (integral : Float) ×
+    IsProduct binary64 fraction (rounded (SECONDS_PER_DAY *ℤ pos NANOS_PER_SECOND)) scaled ×
+    (forget_nan_bits integral ≡ to_whole ties_away binary64 scaled) ×
+    (ticks ≡ float_as_signed 64 integral)
+
+abbrev pub Events : solar_time-SolarDay Float → Type 0
+Events day =
+    Latitude day.sun_transit_altitude ×
+    ((v : Float) → day.sunrise_hour_angle ≡ Some v → Rotation v) ×
+    ((v : Float) → day.sunset_hour_angle ≡ Some v → Rotation v)
+
+abbrev pub ValidObserver : Float → Float → Float → Float → Float → Type 0
+ValidObserver lat lon height pressure temperature =
+    Latitude lat × Rotation lon × (is_finite height ≡ true) × Pressure pressure × Temperature temperature
+
+abbrev pub ValidSurface : Float → Float → Type 0
+ValidSurface slope rotation = Slope slope × Rotation rotation

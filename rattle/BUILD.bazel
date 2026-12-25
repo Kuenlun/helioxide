@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "helioxide",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//calendar:calendar",
+        "//series:series",
+        "//zone:zone",
+    ],
+)
+
+rattle_test(
+    name = "helioxide_test",
+    size = "small",
+    crate = ":helioxide",
+)

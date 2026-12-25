@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+use crate::{Finite, Observer, SpaDateTime, SpaTimeError, Surface, ephemeris, horizontal, time};
+
+/// SPA intermediate and final coordinates at one instant.
+#[derive(Clone, Copy)]
+pub struct SolarPosition {
+    pub julian_day: Finite,
+    pub julian_ephemeris_day: Finite,
+    pub julian_century: Finite,
+    pub julian_ephemeris_century: Finite,
+    pub julian_ephemeris_millennium: Finite,
+    pub earth_heliocentric_longitude: Finite,
+    pub earth_heliocentric_latitude: Finite,
+    pub earth_radius_vector: Finite,
+    pub geocentric_longitude: Finite,
+    pub geocentric_latitude: Finite,
+    pub mean_elongation_moon_sun: Finite,
+    pub mean_anomaly_sun: Finite,
+    pub mean_anomaly_moon: Finite,
+    pub argument_latitude_moon: Finite,
+    pub ascending_longitude_moon: Finite,
+    pub nutation_in_longitude: Finite,
+    pub nutation_in_obliquity: Finite,
+    pub mean_obliquity_arcseconds: Finite,
+    pub true_obliquity: Finite,
+    pub aberration_correction: Finite,
+    pub apparent_sun_longitude: Finite,
+    pub mean_sidereal_time: Finite,
+    pub apparent_sidereal_time: Finite,
+    pub geocentric_right_ascension: Finite,
+    pub geocentric_declination: Finite,
+    pub observer_local_hour_angle: Finite,
+    pub equatorial_horizontal_parallax: Finite,
+    pub parallax_in_right_ascension: Finite,
+    pub topocentric_right_ascension: Finite,
+    pub topocentric_declination: Finite,
+    pub topocentric_local_hour_angle: Finite,
+    pub topocentric_elevation_unrefracted: Finite,
+    pub atmospheric_refraction: Finite,
+    pub topocentric_elevation_corrected: Finite,
+    pub topocentric_zenith: Finite,
+    pub astronomers_azimuth: Finite,
+    pub astronomers_azimuth_signed: Finite,
+    pub topocentric_azimuth: Finite,
+    pub equation_of_time: Finite,
+}
+
+impl SolarPosition {
+    pub fn compute(datetime: SpaDateTime<'_>, observer: Observer) -> Result<Self, SpaTimeError>
+        ensures { (p : _) → result ≡ Ok p → specs.Coordinates p }
+        ensures corrections { (p : _) → result ≡ Ok p → specs.Corrections p }
+        ensures epoch {
+            (p : _) → result ≡ Ok p → (delta_t : _) × specs.Epoch datetime.utc datetime.dut1 delta_t p
+        }
+    {
+        Self::compute_with_delta_t(datetime, datetime.delta_t_seconds()?.get(), observer)
+    }
+
+    pub fn compute_with_delta_t(
+        datetime: SpaDateTime<'_>, delta_t: f64, observer: Observer,
+    ) -> Result<Self, SpaTimeError>
+        ensures { (p : _) → result ≡ Ok p → specs.Coordinates p }
+        ensures corrections { (p : _) → result ≡ Ok p → specs.Corrections p }
+        ensures epoch {
+            (p : _) → result ≡ Ok p → specs.Epoch datetime.utc datetime.dut1 delta_t p
+        }
+    {
+        time::validate_delta_t(delta_t)?;
+        let parts = datetime.utc().julian_parts(datetime.dut1()).ok_or(SpaTimeError::InvalidDateTime)?;
+        let epoch = ephemeris::Epoch::new(parts, delta_t);
+        let century = epoch.ephemeris_century(0.0);
+        let millennium = ephemeris::julian_ephemeris_millennium(century);
+        let sun = ephemeris::Ephemeris::at(century);
+        let [x0, x1, x2, x3, x4] = ephemeris::arguments(century);
+        let mean_sidereal = epoch.mean_sidereal_time();
+        let sidereal = ephemeris::apparent_sidereal_time(mean_sidereal, sun.nutation_longitude, sun.true_obliquity);
+        let hour = horizontal::observer_local_hour_angle(sidereal, observer.longitude(), sun.right_ascension);
+        let parallax = horizontal::equatorial_horizontal_parallax(sun.radius);
+        let latitude = observer.latitude();
+        let topo = horizontal::topocentric_equatorial_coordinates(
+            sun.right_ascension, sun.declination, hour, parallax, latitude, observer.elevation(),
+        );
+        let topo_hour = horizontal::topocentric_local_hour_angle(hour, topo.parallax_in_right_ascension);
+        let projection = horizontal::Projection::horizontal(latitude, topo.declination, topo_hour);
+        let elevation = projection.elevation();
+        let refraction = horizontal::atmospheric_refraction(elevation, observer.pressure(), observer.temperature());
+        let corrected = horizontal::topocentric_elevation_corrected(elevation, refraction);
+        let azimuth = projection.azimuth();
+        let equation = ephemeris::equation_of_time(
+            ephemeris::sun_mean_longitude(millennium), sun.right_ascension, sun.nutation_longitude, sun.true_obliquity,
+        );
+        Ok(Self {
+            julian_day: Finite::checked(epoch.day())?,
+            julian_ephemeris_day: Finite::checked(epoch.ephemeris_day())?,
+            julian_century: Finite::checked(epoch.century())?,
+            julian_ephemeris_century: Finite::checked(century)?,
+            julian_ephemeris_millennium: Finite::checked(millennium)?,
+            earth_heliocentric_longitude: Finite::direction(sun.longitude)?,
+            earth_heliocentric_latitude: Finite::latitude(sun.latitude)?,
+            earth_radius_vector: Finite::in_domain(sun.radius, sun.radius > 0.0)?,
+            geocentric_longitude: Finite::direction(sun.geocentric_longitude)?,
+            geocentric_latitude: Finite::latitude(ephemeris::geocentric_latitude(sun.latitude))?,
+            mean_elongation_moon_sun: Finite::checked(x0)?,
+            mean_anomaly_sun: Finite::checked(x1)?,
+            mean_anomaly_moon: Finite::checked(x2)?,
+            argument_latitude_moon: Finite::checked(x3)?,
+            ascending_longitude_moon: Finite::checked(x4)?,
+            nutation_in_longitude: Finite::checked(sun.nutation_longitude)?,
+            nutation_in_obliquity: Finite::checked(sun.nutation_obliquity)?,
+            mean_obliquity_arcseconds: Finite::checked(sun.mean_obliquity)?,
+            true_obliquity: Finite::checked(sun.true_obliquity)?,
+            aberration_correction: Finite::checked(sun.aberration)?,
+            apparent_sun_longitude: Finite::checked(sun.apparent_longitude)?,
+            mean_sidereal_time: Finite::direction(mean_sidereal)?,
+            apparent_sidereal_time: Finite::checked(sidereal)?,
+            geocentric_right_ascension: Finite::direction(sun.right_ascension)?,
+            geocentric_declination: Finite::latitude(sun.declination)?,
+            observer_local_hour_angle: Finite::direction(hour)?,
+            equatorial_horizontal_parallax: Finite::checked(parallax)?,
+            parallax_in_right_ascension: Finite::rotation(topo.parallax_in_right_ascension)?,
+            topocentric_right_ascension: Finite::checked(topo.right_ascension)?,
+            topocentric_declination: Finite::latitude(topo.declination)?,
+            topocentric_local_hour_angle: Finite::checked(topo_hour)?,
+            topocentric_elevation_unrefracted: Finite::latitude(elevation)?,
+            atmospheric_refraction: Finite::checked(refraction)?,
+            topocentric_elevation_corrected: Finite::checked(corrected)?,
+            topocentric_zenith: Finite::checked(horizontal::zenith_from_elevation(corrected))?,
+            astronomers_azimuth: Finite::direction(azimuth)?,
+            astronomers_azimuth_signed: Finite::rotation(ephemeris::signed_angle(azimuth))?,
+            topocentric_azimuth: Finite::direction(horizontal::topocentric_azimuth_angle(azimuth))?,
+            equation_of_time: Finite::checked(equation)?,
+        })
+    }
+
+    pub fn surface_incidence(&self, surface: Surface) -> Result<Finite, SpaTimeError>
+        ensures { (v : _) → result ≡ Ok v → specs.Slope v }
+    {
+        Finite::inclination(horizontal::surface_incidence_angle(
+            self.topocentric_zenith.get(), self.astronomers_azimuth.get(),
+            surface.slope(), surface.azimuth_rotation(),
+        ))
+    }
+}

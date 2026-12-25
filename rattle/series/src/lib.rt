@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
+
+//! Periodic terms in SPA tables A4.2 and A4.3. Each vector holds four rows.
+
+#![total]
+
+mod earth;
+mod nutation;
+
+use core::simd::num::SimdFloat;
+use core::simd::{StdFloat, f64x4};
+
+pub use earth::{latitude, longitude, radius};
+pub use nutation::{arguments, corrections};
+
+type Column = [f64; 4];
+
+#[inline(always)]
+fn lanes(column: Column) -> f64x4 {
+    f64x4::from_array(column)
+}
+
+#[inline(always)]
+fn all(value: f64) -> f64x4 {
+    f64x4::splat(value)
+}
+
+// Nearest integer on the bounded SPA domain, where one ulp at the bias is exactly one.
+#[inline(always)]
+fn nearest(turns: f64x4) -> f64x4 {
+    let bias = all(6755399441055744.0);
+    (turns + bias) - bias
+}
+
+// Chebyshev interpolation of sin(x) / x on the reduced interval, |x| <= pi / 2.
+#[inline(always)]
+fn sine(x: f64x4) -> f64x4 {
+    let z = x * x;
+    let p = all(-7.374387503862757e-13).mul_add(z, all(1.6048168318165643e-10));
+    let p = p.mul_add(z, all(-2.505188194671259e-8)).mul_add(z, all(2.7557316609073673e-6));
+    let p = p.mul_add(z, all(-0.00019841269824861897)).mul_add(z, all(0.008333333333282756));
+    x * p.mul_add(z, all(-0.16666666666666072)).mul_add(z, all(1.0))
+}
+
+#[inline(always)]
+fn cosine(angle: f64x4) -> f64x4 {
+    // Split 2 pi to retain the low bits after removing up to 103,000 turns.
+    let turns = nearest(angle * all(0.15915494309189535));
+    let high = turns.mul_add(all(-6.2831853069365025), angle);
+    let reduced = turns.mul_add(all(-2.430840202602477e-10), high);
+    sine(all(1.5707963267948966) - reduced.abs())
+}
+
+#[inline(always)]
+fn cosine_degrees(angle: f64x4) -> f64x4 {
+    let turns = nearest(angle * all(0.002777777777777778));
+    let reduced = turns.mul_add(all(-360.0), angle);
+    sine((all(90.0) - reduced.abs()) * all(0.017453292519943295))
+}
