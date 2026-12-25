@@ -46,12 +46,18 @@ fn show_time(label: &str, instant: Option<ZonedDateTime>) -> io::Result<()> {
     let date = t.date;
     let sign = if value.offset < 0 { "-" } else { "+" };
     let magnitude = value.offset.unsigned_abs();
-    writeln!(
-        io::stdout(),
-        "{label}: {:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}{sign}{:02}:{:02}[Europe/Madrid]",
+    let mut out = io::stdout().lock();
+    write!(
+        out,
+        "{label}: {:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}{sign}{:02}:{:02}",
         date.year, date.month, date.day, t.hour, t.minute, t.second, t.nanosecond,
         magnitude / 3600, magnitude / 60 % 60,
-    )
+    )?;
+    let seconds = magnitude % 60;
+    if seconds != 0 {
+        write!(out, ":{seconds:02}")?;
+    }
+    writeln!(out, "[Europe/Madrid]")
 }
 
 #[unconfined]

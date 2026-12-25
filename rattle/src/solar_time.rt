@@ -73,6 +73,7 @@ impl SolarDay {
         }
         ensures angles { (day : _) → result ≡ Ok day → specs.Events day }
     {
+        let zone = zone.resolve().ok_or(SpaTimeError::InvalidTimeZone)?;
         let start = zone.start_of_day(local).ok_or(SpaTimeError::EventOutOfRange)?;
         let parts = DateTime::julian_parts_at_second(start, dut1).ok_or(SpaTimeError::EventOutOfRange)?;
         let model = EventModel::new(Epoch::new(parts, delta_t), observer);
@@ -81,13 +82,13 @@ impl SolarDay {
             noon.fraction.sub(model.center), NOON_MARGIN_DEGREES.div(TURN),
             noon.hour_angle, MAX_TRANSIT_RESIDUAL_DEGREES,
         )?;
-        let transit = event_datetime(start, zone, noon.fraction)?;
+        let transit = event_datetime(start, &zone, noon.fraction)?;
         if !transit.local.date.same(local.local.date) {
             return Err(SpaTimeError::EventOutOfRange);
         }
         let (rise, set) = model.horizon_events(noon, observer.latitude());
-        let (sunrise, sunrise_hour_angle) = crossing_datetime(start, zone, &model, rise)?;
-        let (sunset, sunset_hour_angle) = crossing_datetime(start, zone, &model, set)?;
+        let (sunrise, sunrise_hour_angle) = crossing_datetime(start, &zone, &model, rise)?;
+        let (sunset, sunset_hour_angle) = crossing_datetime(start, &zone, &model, set)?;
         let altitude = sun_altitude_at_event(observer.latitude(), noon.declination, noon.hour_angle);
         Ok(Self {
             transit, sunrise, sunset, sun_transit_altitude: Finite::latitude(altitude)?,
@@ -112,7 +113,7 @@ fn check_solution(offset: f64, radius: f64, residual: f64, limit: f64) -> Result
 }
 
 fn crossing_datetime(
-    start: i64, zone: TimeZone<'_>, model: &EventModel, event: Option<Event>,
+    start: i64, zone: &time::ResolvedZone<'_>, model: &EventModel, event: Option<Event>,
 ) -> Result<(Option<ZonedDateTime>, Option<Finite>), SpaTimeError>
     ensures pair {
         (time : _) → (angle : _) → result ≡ Ok (time, angle) →
@@ -135,7 +136,7 @@ fn crossing_datetime(
     }
 }
 
-fn event_datetime(start: i64, zone: TimeZone<'_>, fraction: f64) -> Result<ZonedDateTime, SpaTimeError>
+fn event_datetime(start: i64, zone: &time::ResolvedZone<'_>, fraction: f64) -> Result<ZonedDateTime, SpaTimeError>
     ensures {
         (t : _) → result ≡ Ok t → specs.Elapsed fraction
             ((t.unix_seconds -ℤ start) *ℤ pos calendar_types.NANOS_PER_SECOND +ℤ pos t.local.nanosecond)
@@ -149,7 +150,7 @@ fn event_datetime(start: i64, zone: TimeZone<'_>, fraction: f64) -> Result<Zoned
 }
 
 // Euclidean division keeps the subsecond positive for a sunrise before midnight.
-fn project_event(start: i64, zone: TimeZone<'_>, elapsed: i64) -> Result<ZonedDateTime, SpaTimeError>
+fn project_event(start: i64, zone: &time::ResolvedZone<'_>, elapsed: i64) -> Result<ZonedDateTime, SpaTimeError>
     ensures {
         (t : _) → result ≡ Ok t →
         (t.unix_seconds -ℤ start) *ℤ pos calendar_types.NANOS_PER_SECOND +ℤ pos t.local.nanosecond ≡ elapsed

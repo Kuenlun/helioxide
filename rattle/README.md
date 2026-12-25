@@ -38,7 +38,7 @@ The [Alicante example](cli/src/main.rt) uses the public `//:helioxide` target. T
 - Create an `Observer` and a `Surface` with their checked constructors. Use `SolarPosition::compute`, `surface_incidence` and `SolarDay::compute`. Both `compute_with_delta_t` methods accept an explicit ΔT in seconds. Read numerical outputs with `Finite::get`.
 - Check each `Result`. A civil date without a transit gives `EventOutOfRange`. At high latitudes either horizon crossing can be absent. A crossing and its hour angle are present together. A valid crossing can lie on the adjacent date. Event timestamps retain nanoseconds to preserve the date at midnight. Their physical accuracy depends on the solar model and the inputs.
 
-The calendar includes Julian leap days and skips October 5 through 14, 1582. The decimal year for the ΔT approximation uses the actual length of that calendar year, including the 355 days of 1582. The time zone reader supports historical transitions and recurring POSIX rules. It rejects leap-second timelines and unspecified offsets.
+The calendar includes Julian leap days and skips October 5 through 14, 1582. The decimal year for the ΔT approximation uses the actual length of that calendar year, including the 355 days of 1582. The time zone reader supports historical transitions and recurring POSIX rules. It rejects leap-second timelines, unordered transitions, invalid type references and unspecified offsets. In a file with transitions and no footer, the last transition marks the start of unspecified time under [RFC 9636 §3.2](https://www.rfc-editor.org/rfc/rfc9636.html#section-3.2).
 
 ## What verification covers
 
