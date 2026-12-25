@@ -2,6 +2,18 @@
 
 This is a native [Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle) implementation of the [Solar Position Algorithm](https://midcdmz.nlr.gov/spa/). The library, example and benchmark use Rattle's native dialect and standard library. The executables are self-contained. AnTT files specify and prove contracts. Bash and Python drive the build and the numerical checks.
 
+## Run a release
+
+On x86-64-v3 Linux with `tzdata`, download the archive and `SHA256SUMS` from the same [Helioxide Rattle prerelease](https://github.com/Kuenlun/helioxide/releases?q=rattle-v). Run these commands in a directory containing just those downloads.
+
+```sh
+sha256sum -c SHA256SUMS &&
+tar -xzf helioxide-rattle-*.tar.gz &&
+./helioxide-rattle-*/helioxide-rattle
+```
+
+The executable prints the current position, surface incidence and civil-day events for Alicante in Europe/Madrid. To authenticate the checksum using a trusted signing key, compare `SHA256SUMS` with the signed message shown by `git tag -v rattle-v<version>` in a checkout containing the tag.
+
 ## Build and run
 
 Use x86-64-v3 Linux, a systemd user session with cgroup v2, Bash, GCC, Python 3.12 or later, curl, GNU tar, zstd, util-linux and the system time zone database. Allow space for Bazel and its dependencies. Run these commands from the repository root.
@@ -14,7 +26,7 @@ Use x86-64-v3 Linux, a systemd user session with cgroup v2, Bash, GCC, Python 3.
 
 The first command prepares the compiler, checks the numerical bounds, proves the programs, runs the test suites and checks events on every supported calendar date. The first verification of the standard library takes most of the time. Later builds reuse Bazel's validated outputs. The driver serializes local builds, limits CPU use to three cores and disables swap for the build. Its memory limit is the smaller of 7,680 MiB and the available memory above a 4,096 MiB reserve. The driver also stops its own process group if available memory drops below the reserve during a build. Close memory-intensive applications before retrying.
 
-`run` prints the current position, incidence and civil-day events for Alicante in Europe/Madrid. `install` writes `helioxide-rattle` to `~/.local/bin`. Use `setup` to install only the toolchain or `build` to produce `rattle/bazel-bin/cli/sun`. Set `HELIOXIDE_PREFIX` to change the installation prefix.
+`run` prints the Alicante example. `install` writes `helioxide-rattle` to `~/.local/bin`. Use `setup` to install only the toolchain or `build` to produce `rattle/bazel-bin/cli/sun`. Set `HELIOXIDE_PREFIX` to change the installation prefix.
 
 The [installer](prepare) pins the upstream sources, Bazelisk and a [community compiler build](https://github.com/CS21B043/rattle-bench/releases/tag/rattle-3237c1496). Its SHA-256 matches [independent bootstraps](https://github.com/anthropics/rattle/issues/13#issuecomment-7861910747). Only proof scheduling changes in the distribution. Bazel builds the standard library proofs locally with `checked=off`, which disables the upstream precomputed proof cache.
 
@@ -48,3 +60,9 @@ Run `./rattle/helioxide sweep` to reevaluate the position at each returned event
 
 - Every supported date gets one latitude between -60° and 60° with automatic ΔT. Both crossings must occur in order on opposite sides of the transit.
 - Each interior date gets a second site between 60° and 90° in absolute latitude. The sweep alternates hemispheres, tests the two ΔT limits and reaches both poles. For a missing crossing it checks for a sign change beyond the SPA uncertainty at transit and 12 hours on either side. The two boundary dates are excluded because those observations can fall outside the supported years.
+
+## Publish a prerelease
+
+Add a dated `X.Y.Z-alpha.N`, `X.Y.Z-beta.N` or `X.Y.Z-rc.N` section to the [Rattle changelog](CHANGELOG.md). Check the extracted notes with `./rattle/helioxide notes`. The `./rattle/helioxide package` command runs the full checks, creates the archive and checksum in `rattle/dist/`, compares the unpacked executable against the verified image and runs it.
+
+From a clean checkout of the signed release revision, use `./rattle/helioxide publish` with Git signing configured and GitHub CLI authenticated. It repeats the package checks, signs the archive checksum in the `rattle-v<version>` tag, pushes that tag to `origin` and publishes a GitHub prerelease. The Rattle workflow rebuilds the package on pull requests and pushes to `58-rattle`, and compares the rebuilt checksum with the tag on release pushes. The Rust release channel keeps its own version and latest release.
