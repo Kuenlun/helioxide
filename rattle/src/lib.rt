@@ -16,6 +16,7 @@ mod types;
 mod tests;
 
 pub use calendar::{Date, DateTime, delta_t};
+pub use horizontal::Horizon;
 pub use position::SolarPosition;
 pub use solar_time::SolarDay;
 pub use time::{SpaDateTime, TimeZone, ZonedDateTime};

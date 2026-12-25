@@ -2,6 +2,8 @@
 
 Run `python3 -I certify.py` here or `./rattle/helioxide check` at the repository root. The [checker](certify.py) uses exact fractions from the Python standard library. Its reference is real arithmetic on the SPA formulas, with the same UTC date, clock, binary64 inputs and chosen ΔT. Table entries denote exact decimals, except for the five rational cubic coefficients from equations 15 to 19. The checker verifies their binary64 encodings.
 
+Horizon refraction ranges from −1° to +1°. The solar centre cutoff is the negative sum of the 0.26667° solar radius and the requested refraction. The standard 0.5667° selects the exact decimal −0.83337° before rounding, including when requested explicitly. For other values the checker includes the rounding of the solar radius and the addition. The local solver for nearly tangent crossings uses the exact decimal standard or the full binary64 custom cutoff.
+
 For equation 42 the real-valued reference uses `cos(x) / sin(x)`, where x is the adjusted elevation in radians. This continuous extension of reciprocal tangent gives zero correction at exactly π/2. The checker separately bounds the floating-point tangent used by the program.
 
 The [Rattle contracts](README.md#what-verification-covers) apply to the compiled programs. This additional calculation models the order of operations by hand. It checks digests of the reviewed source and reads its tables and constants. When a digest changes, check the formulas, evaluation order and data layout against the model before updating it.
@@ -21,12 +23,12 @@ Each limit in the table includes the conversion from UTC and is an absolute erro
 | Azimuth | 6.1e-7° | Terrestrial, projection, circular |
 | Surface incidence | 6.2e-7° | Terrestrial, atmosphere, projection |
 | Transit hour angle | 3.5e-6° | Returned transit |
-| Sunrise and sunset altitude relative to -0.83337° | 2.9e-4° | Returned crossing |
+| Sunrise and sunset altitude relative to the selected horizon | 2.9e-4° | Returned crossing |
 | Time to the nearest model transit | 0.00085 s | Returned transit |
 | Time to the nearest model horizon crossing | 0.10 s | Returned crossing, absolute latitude at most 60° |
 
 - **Terrestrial** means an absolute observer height at most 6,378,140 m. Beyond the Sun the parallax vector can reverse direction. Close to a zero vector, a small position error can produce a large angular error.
-- **Atmosphere** requires `(P / 1010) * (283 / (273 + T)) ≤ 2` for pressure P in millibars and temperature T in °C. The exact unrefracted elevation must be more than 6.1e-9° from the cutoff at -0.83337°. Crossing that threshold switches the correction on or off.
+- **Atmosphere** requires `(P / 1010) * (283 / (273 + T)) ≤ 2` for pressure P in millibars and temperature T in °C. The exact unrefracted elevation must be more than 6.1e-9° from the selected cutoff. Crossing that threshold switches the correction on or off.
 - **Projection** requires a horizontal component of the ideal unit direction of at least 0.01, equal to the cosine of the unrefracted elevation. At the zenith or nadir azimuth is undefined.
 
 ## Time and ephemeris
@@ -51,9 +53,11 @@ In the local and panel frames, the solar vector has one axial and two transverse
 
 The [elementary function contracts](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/core/specs/Numbers/Elementary.antt) allow a relative perturbation of at most `2^-56` before rounding and an extra rounding at the smallest sizes. Even that perturbation at π/2 and π leaves the results below the next rounding midpoint. The corresponding degree values stay within 90° and 180°.
 
-The checker also bounds the parallax vector at the largest finite binary64 height and the refraction term over the full pressure and temperature ranges. The smallest allowed temperature gap above -273 °C is one binary64 step. For the adjusted elevation in equation 42, the sine stays away from zero. The enclosure of π places the tangent pole strictly between two adjacent binary64 arguments. Expressing the correction through cotangent bounds the error across that pole. These range checks establish numerical headroom even where the tighter angular bounds have additional conditions.
+The checker also bounds the parallax vector at the largest finite binary64 height and the refraction term over the full pressure and temperature ranges. The smallest allowed temperature gap above -273 °C is one binary64 step. Above the lowest cutoff, the derivative of the adjusted elevation in equation 42 is between zero and one. The checker bounds arithmetic at the rounded elevation and adds the elevation error once. The sine of the adjusted angle stays away from zero. The enclosure of π places the tangent pole strictly between two adjacent binary64 arguments. Expressing the correction through cotangent bounds the error across that pole. These range checks establish numerical headroom even where the tighter angular bounds have additional conditions.
 
 ## Civil-day events
+
+The standard horizon fixes the interpolation nodes for every calculation. Changing refraction therefore preserves transit and its altitude. The crossing solver compares its candidates and final residuals with the selected horizon.
 
 Near the poles the seasonal change in declination can carry the Sun through the horizon after a daily minimum. Fixed twelve-hour intervals around consecutive noons can overlap or leave gaps. The solver bounds this search by the lower transits, where the hour angle is 180°. If a rotation contains three crossings, `SolarDay` reports the pair around the daily maximum.
 

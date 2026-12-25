@@ -5,7 +5,7 @@
 
 mod grazing;
 
-use crate::{Finite, Observer, SpaDateTime, SpaTimeError, TimeZone, ZonedDateTime, time};
+use crate::{Finite, Horizon, Observer, SpaDateTime, SpaTimeError, TimeZone, ZonedDateTime, time};
 use crate::ephemeris::{Ephemeris, Epoch, TURN, apply_nutation, signed_angle, unit};
 use calendar::{DateTime, NANOS_PER_SECOND, SECONDS_PER_DAY};
 use core::num::casts::FloatCast;
@@ -34,8 +34,6 @@ const MAX_DAILY_DECLINATION_CHANGE_DEGREES: f64 = 0.5;
 const NOON_MARGIN_DEGREES: f64 = 8.0;
 const MAX_TRANSIT_RESIDUAL_DEGREES: f64 = 1e-7;
 const MAX_HORIZON_RESIDUAL_SINE: f64 = 1e-9;
-// The rounded sine of the SPA horizon in radians, checked by certify.py.
-const HORIZON_SINE: f64 = -0.014544537537952037;
 pub const SPA_UNCERTAINTY_DEGREES: f64 = 0.0003;
 
 /// Solar noon and its horizon crossings. If a direction occurs twice in one
@@ -59,7 +57,7 @@ impl SolarDay {
             (day : _) → result ≡ Ok day → specs.OnLocalDate datetime.utc datetime.offset day.transit.local.date
         }
     {
-        Self::compute_with_delta_t(datetime, datetime.delta_t_seconds()?.get(), observer)
+        Self::compute_with_horizon(datetime, observer, Horizon::STANDARD)
     }
 
     pub fn compute_with_delta_t(
@@ -71,12 +69,35 @@ impl SolarDay {
             (day : _) → result ≡ Ok day → specs.OnLocalDate datetime.utc datetime.offset day.transit.local.date
         }
     {
+        Self::compute_with_delta_t_and_horizon(datetime, delta_t, observer, Horizon::STANDARD)
+    }
+
+    pub fn compute_with_horizon(
+        datetime: SpaDateTime<'_>, observer: Observer, horizon: Horizon,
+    ) -> Result<Self, SpaTimeError>
+        ensures { (day : _) → result ≡ Ok day → specs.Events day }
+        ensures date {
+            (day : _) → result ≡ Ok day → specs.OnLocalDate datetime.utc datetime.offset day.transit.local.date
+        }
+    {
+        Self::compute_with_delta_t_and_horizon(datetime, datetime.delta_t_seconds()?.get(), observer, horizon)
+    }
+
+    pub fn compute_with_delta_t_and_horizon(
+        datetime: SpaDateTime<'_>, delta_t: f64, observer: Observer, horizon: Horizon,
+    ) -> Result<Self, SpaTimeError>
+        ensures delta { (day : _) → result ≡ Ok day → specs.DeltaT delta_t }
+        ensures { (day : _) → result ≡ Ok day → specs.Events day }
+        ensures date {
+            (day : _) → result ≡ Ok day → specs.OnLocalDate datetime.utc datetime.offset day.transit.local.date
+        }
+    {
         time::validate_delta_t(delta_t)?;
-        Self::for_day(datetime.datetime()?, datetime.time_zone(), datetime.dut1(), delta_t, observer)
+        Self::for_day(datetime.datetime()?, datetime.time_zone(), datetime.dut1(), delta_t, observer, horizon)
     }
 
     fn for_day(
-        local: ZonedDateTime, zone: TimeZone<'_>, dut1: f64, delta_t: f64, observer: Observer,
+        local: ZonedDateTime, zone: TimeZone<'_>, dut1: f64, delta_t: f64, observer: Observer, horizon: Horizon,
     ) -> Result<Self, SpaTimeError>
         ensures date {
             (day : _) → result ≡ Ok day → day.transit.local.date ≡ local.local.date
@@ -86,7 +107,7 @@ impl SolarDay {
         let zone = zone.resolve().ok_or(SpaTimeError::InvalidTimeZone)?;
         let start = zone.start_of_day(local).ok_or(SpaTimeError::EventOutOfRange)?;
         let parts = DateTime::julian_parts_at_second(start, dut1).ok_or(SpaTimeError::EventOutOfRange)?;
-        let model = EventModel::new(Epoch::new(parts, delta_t), observer);
+        let model = EventModel::new(Epoch::new(parts, delta_t), observer, horizon);
         let noon = model.transit();
         check_solution(
             noon.fraction.sub(model.center), NOON_MARGIN_DEGREES.div(TURN),
@@ -135,7 +156,7 @@ fn crossing_datetime(
         Some(value) => {
             check_solution(
                 value.fraction.sub(model.center), SEARCH_RADIUS.add(NOON_MARGIN_DEGREES.div(TURN)),
-                model.event_sine(value).sub(HORIZON_SINE), MAX_HORIZON_RESIDUAL_SINE,
+                model.event_sine(value).sub(model.horizon.sine), MAX_HORIZON_RESIDUAL_SINE,
             )?;
             Ok((
                 Some(event_datetime(start, zone, value.fraction)?),
@@ -192,6 +213,11 @@ fn horizon_cosine(phi: (f64, f64), delta: (f64, f64), horizon_sine: f64) -> f64 
     let (sin_phi, cos_phi) = phi;
     let (sin_delta, cos_delta) = delta;
     (-sin_phi).mul_add(sin_delta, horizon_sine).div(cos_phi.mul(cos_delta))
+}
+
+#[inline]
+fn crossing_arc(phi: (f64, f64), delta: (f64, f64), horizon: Horizon) -> f64 {
+    unit(horizon_cosine(phi, delta, horizon.sine)).acos().to_degrees().div(TURN)
 }
 
 pub fn sunrise_sunset_local_hour_angle(latitude: f64, declination: f64, horizon: f64) -> Option<f64> {
@@ -315,6 +341,7 @@ struct EventModel {
     mean_alpha: Interpolation,
     delta: Interpolation,
     latitude: (f64, f64),
+    horizon: Horizon,
     arc: f64,
     longitude: f64,
 }
@@ -328,7 +355,7 @@ fn sample(epoch: Epoch, offset_days: f64) -> (f64, f64) {
 }
 
 impl EventModel {
-    fn new(epoch: Epoch, observer: Observer) -> Self {
+    fn new(epoch: Epoch, observer: Observer, horizon: Horizon) -> Self {
         let sidereal = epoch.mean_sidereal_time();
         let longitude = observer.longitude();
         // Center the three samples on mean solar noon. Near midnight, use
@@ -342,12 +369,19 @@ impl EventModel {
         };
         let (a1, d1) = sample(epoch, center);
         let latitude = observer.latitude().to_radians().sin_cos();
-        let cosine = horizon_cosine(latitude, d1.to_radians().sin_cos(), HORIZON_SINE);
-        let arc = unit(cosine).acos().to_degrees().div(TURN);
+        // Fix the interpolation nodes so changing the horizon preserves solar noon.
+        // Seed Newton at the requested horizon to avoid extra iterations.
+        let declination = d1.to_radians().sin_cos();
+        let standard_arc = crossing_arc(latitude, declination, Horizon::STANDARD);
+        let arc = if horizon.elevation() == HORIZON {
+            standard_arc
+        } else {
+            crossing_arc(latitude, declination, horizon)
+        };
         // Near a pole the seasonal motion can exceed the daily amplitude.
         // Sample near the turns in the altitude rate instead of using a fixed declination.
         let seasonal = observer.latitude().abs() >= 90.0_f64.sub(MAX_DAILY_DECLINATION_CHANGE_DEGREES);
-        let spacing = if seasonal { QUARTER_DAY } else if arc > margin { arc } else { 0.5 };
+        let spacing = if seasonal { QUARTER_DAY } else if standard_arc > margin { standard_arc } else { 0.5 };
         let (a0, d0) = sample(epoch, center.sub(spacing));
         let (a2, d2) = sample(epoch, center.add(spacing));
         let mean_alpha = Interpolation::new(a0, a1, a2, spacing);
@@ -355,7 +389,7 @@ impl EventModel {
         Self {
             sidereal, rotation: epoch.sidereal_rate(), center, mean_alpha,
             delta: if seasonal { delta.polar_declination(mean_alpha.slope) } else { delta },
-            latitude, arc, longitude,
+            latitude, horizon, arc, longitude,
         }
     }
 
@@ -424,14 +458,14 @@ impl EventModel {
     fn point(&self, day: &grazing::Day, fraction: f64, maximum: bool) -> HorizonPoint {
         let height = self.altitude_and_rate(fraction).0;
         // Sine changes by at most the angular displacement in radians.
-        if height.sub(HORIZON_SINE).abs() <= SPA_UNCERTAINTY_DEGREES.to_radians() {
+        if height.sub(self.horizon.sine).abs() <= SPA_UNCERTAINTY_DEGREES.to_radians() {
             let direct = self.event_sine(self.coordinates(fraction, Some(day.epoch)));
-            if direct.sub(HORIZON_SINE).abs() <= MAX_HORIZON_RESIDUAL_SINE {
+            if direct.sub(self.horizon.sine).abs() <= MAX_HORIZON_RESIDUAL_SINE {
                 return day.curve(fraction).turning_point(maximum);
             }
-            HorizonPoint { fraction, above: direct > HORIZON_SINE, method: Method::Direct }
+            HorizonPoint { fraction, above: direct > self.horizon.sine, method: Method::Direct }
         } else {
-            HorizonPoint { fraction, above: height > HORIZON_SINE, method: Method::Interpolated }
+            HorizonPoint { fraction, above: height > self.horizon.sine, method: Method::Interpolated }
         }
     }
 
@@ -441,8 +475,8 @@ impl EventModel {
         let fraction = self.meridian(estimate, TURN.mul(0.5));
         let delta = self.delta.value(fraction.sub(self.center));
         let height = latitude.add(delta).abs().sub(90.0);
-        if height.sub(HORIZON).abs() > SPA_UNCERTAINTY_DEGREES {
-            return HorizonPoint { fraction, above: height > HORIZON, method: Method::Interpolated };
+        if height.sub(self.horizon.elevation()).abs() > SPA_UNCERTAINTY_DEGREES {
+            return HorizonPoint { fraction, above: height > self.horizon.elevation(), method: Method::Interpolated };
         }
 
         // Adjacent days fit different polynomials. Resolve a close call from
@@ -461,7 +495,7 @@ impl EventModel {
         let (_, delta) = sample(midnight, offset);
         HorizonPoint {
             fraction: shift.add(phase.sub(parts.1)).add(offset),
-            above: latitude.add(delta).abs().sub(90.0) > HORIZON,
+            above: latitude.add(delta).abs().sub(90.0) > self.horizon.elevation(),
             method: Method::Direct,
         }
     }
@@ -474,8 +508,8 @@ impl EventModel {
         let drift = self.delta.drift(transit.sub(self.center), radius);
         let meridian = 90.0_f64.sub(latitude.sub(noon.declination).abs());
         let opposite = latitude.add(noon.declination).abs().sub(90.0);
-        if meridian.add(drift) < HORIZON.sub(SPA_UNCERTAINTY_DEGREES)
-            || opposite.sub(drift) > HORIZON.add(SPA_UNCERTAINTY_DEGREES)
+        if meridian.add(drift) < self.horizon.elevation().sub(SPA_UNCERTAINTY_DEGREES)
+            || opposite.sub(drift) > self.horizon.elevation().add(SPA_UNCERTAINTY_DEGREES)
         {
             return (None, None);
         }
@@ -488,7 +522,7 @@ impl EventModel {
         let residual = noon.hour_angle.abs().add(SPA_UNCERTAINTY_DEGREES);
         let rate = self.rotation.sub(TURN).sub(self.mean_alpha.rate(transit.sub(self.center)));
         let phase = self.mean_alpha.curvature.abs().mul_add(0.125, rate.abs().mul_add(0.5, residual));
-        let separated = meridian.sub(residual) > HORIZON && opposite.add(drift).add(phase) < HORIZON;
+        let separated = meridian.sub(residual) > self.horizon.elevation() && opposite.add(drift).add(phase) < self.horizon.elevation();
         if separated {
             let offset = self.arc;
             return (
@@ -506,7 +540,7 @@ impl EventModel {
         let evening = transit.add(QUARTER_DAY);
         let early = self.altitude_and_rate(morning);
         let late = self.altitude_and_rate(evening);
-        let day = grazing::Day { epoch, delta_t, latitude, longitude: self.longitude };
+        let day = grazing::Day { epoch, delta_t, latitude, longitude: self.longitude, horizon: self.horizon };
         let (before, center, after) = if let Some((minimum, maximum)) =
             self.close_turns(&day, morning, early, false)
         {
@@ -541,7 +575,7 @@ impl EventModel {
         &self, day: &grazing::Day, quarter: f64, motion: (f64, f64), maximum_first: bool,
     ) -> Option<(HorizonPoint, HorizonPoint)> {
         let margin = SPA_UNCERTAINTY_DEGREES.to_radians();
-        if motion.0.sub(HORIZON_SINE).abs() > margin || motion.1.abs() > margin {
+        if motion.0.sub(self.horizon.sine).abs() > margin || motion.1.abs() > margin {
             return None;
         }
         day.curve(quarter).close_turns(maximum_first)
@@ -568,11 +602,11 @@ impl EventModel {
         let tolerance = TOLERANCE_SECONDS.div(f64::rounded_from(SECONDS_PER_DAY));
         for _ in 0..NEWTON_STEPS {
             let (height, rate) = self.altitude_and_rate(estimate);
-            let residual = height.sub(HORIZON_SINE);
+            let residual = height.sub(self.horizon.sine);
             if residual == 0.0 {
                 return self.coordinates(estimate, None);
             }
-            if (height < HORIZON_SINE) == rising {
+            if (height < self.horizon.sine) == rising {
                 lower = estimate;
             } else {
                 upper = estimate;
@@ -613,7 +647,7 @@ impl EventModel {
                     if step >= REFINEMENT_STEPS {
                         return self.coordinates(middle, direct);
                     }
-                    let residual = self.event_sine(self.coordinates(middle, direct)).sub(HORIZON_SINE);
+                    let residual = self.event_sine(self.coordinates(middle, direct)).sub(self.horizon.sine);
                     // A shallow crossing can lie beyond the extremum's sample window.
                     // Recenter when the daily rotation cannot distinguish the slope
                     // from a stationary horizon within the angular uncertainty.
@@ -659,7 +693,7 @@ impl EventModel {
         for _ in 0..REFINEMENT_STEPS {
             let fraction = midpoint(lower, upper);
             let (height, rate) = self.altitude_and_rate(fraction);
-            let clearance = if maximum { height.sub(HORIZON_SINE) } else { HORIZON_SINE.sub(height) };
+            let clearance = if maximum { height.sub(self.horizon.sine) } else { self.horizon.sine.sub(height) };
             if clearance > margin {
                 return HorizonPoint { fraction, above: maximum, method: Method::Interpolated };
             }
