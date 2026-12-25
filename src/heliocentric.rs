@@ -254,7 +254,13 @@ mod tables {
         [1.0, 3.84, 12566.15],
     ];
 
-    const L5: &[[f64; 3]] = &[[1.0, 3.14, 0.0]];
+    // L5 is cos(3.14) at every epoch. The published phase differs from π.
+    const L5: Subseries = Subseries {
+        constant: -0.999_998_731_727_539_5,
+        blocks: &[],
+        #[cfg(test)]
+        rows: &[[1.0_f64, 3.14_f64, 0.0_f64]],
+    };
 
     pub(super) const L_TERMS: [Subseries; 6] = [
         packed!(L0),
@@ -265,7 +271,7 @@ mod tables {
         packed!(L2),
         packed!(L3),
         packed!(L4),
-        packed!(L5),
+        L5,
     ];
 
     const B0: &[[f64; 3]] = &[
@@ -479,7 +485,11 @@ mod tests {
                     .iter()
                     .map(|&[a, b, c]| a * c.mul_add(jme, b).cos())
                     .sum();
-                let expected = direct + terms.constant;
+                let expected = if terms.blocks.is_empty() {
+                    direct
+                } else {
+                    direct + terms.constant
+                };
                 let actual = periodic_subseries_sum(terms, jme);
                 let rounding = expected.next_up() - expected;
                 assert!(
