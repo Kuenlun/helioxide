@@ -36,17 +36,10 @@ pub(crate) fn mul_add(a: Lanes, b: Lanes, mut c: Lanes) -> Lanes {
 
 #[inline]
 const fn nearest_turn(turns: f64) -> f64 {
-    #[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
-    {
-        // SSE2 lacks packed rounding. Within ±2^51 this shift places the
-        // value where adjacent binary64 numbers are exactly one turn apart.
-        const SHIFT: f64 = 6_755_399_441_055_744.0;
-        (turns + SHIFT) - SHIFT
-    }
-    #[cfg(not(all(target_arch = "x86_64", not(target_feature = "sse4.1"))))]
-    {
-        turns.round_ties_even()
-    }
+    // For |turns| <= 2^51, adjacent binary64 numbers at this bias are
+    // one turn apart. A packed addition thus rounds all lanes to even.
+    const SHIFT: f64 = 6_755_399_441_055_744.0;
+    (turns + SHIFT) - SHIFT
 }
 
 #[inline]
@@ -57,8 +50,8 @@ pub(crate) fn cosine_degrees(angle: f64) -> f64 {
 }
 
 // Chebyshev interpolation of sin(sqrt(z))/sqrt(z) at the eight roots of T₈
-// mapped to [0, (π/2)²]. The interpolation error in sin(x) is below 2e-16
-// before rounding. Evaluating independent rows together lets LLVM use SIMD.
+// mapped to [0, (π/2)²]. Pin the constant at one to keep cos(0) exact.
+// Evaluating independent rows together lets LLVM use SIMD.
 #[inline]
 fn sine(x: f64) -> f64 {
     const COEFFICIENTS: [f64; 8] = [
@@ -69,7 +62,7 @@ fn sine(x: f64) -> f64 {
         -0.000_198_412_698_248_618_97,
         0.008_333_333_333_282_756,
         -0.166_666_666_666_660_72,
-        0.999_999_999_999_999_9,
+        1.0,
     ];
     let z = x * x;
     let [first, rest @ ..] = COEFFICIENTS;
@@ -93,6 +86,20 @@ pub(crate) fn cosine(angle: f64) -> f64 {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constant_terms_and_half_turn_ties_are_exact() {
+        assert_eq!(cosine(0.0).to_bits(), 1.0_f64.to_bits());
+        assert_eq!(cosine_degrees(0.0).to_bits(), 1.0_f64.to_bits());
+        for half in [-103_000.5_f64, -1.5_f64, 0.5_f64, 1.5_f64, 103_000.5_f64] {
+            for value in [half.next_down(), half, half.next_up()] {
+                assert_eq!(
+                    nearest_turn(value).to_bits(),
+                    value.round_ties_even().to_bits()
+                );
+            }
+        }
+    }
 
     #[test]
     fn reduction_keeps_quadrant_boundaries_and_large_turn_counts() {

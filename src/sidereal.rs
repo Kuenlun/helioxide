@@ -4,22 +4,58 @@
 
 //! Mean (`ν₀`) and apparent (`ν`) sidereal time at Greenwich. Section 3.8.
 
-use crate::helper::limit_degrees;
+use crate::helper::{FULL_REVOLUTION_DEGREES, limit_degrees};
+use crate::julian::{DAYS_PER_CENTURY, J2000};
+
+use crate::wide::Wide;
+
+const SIDEREAL_ORIGIN: f64 = 280.460_618_37;
+const SIDEREAL_DRIFT: f64 = 0.985_647_366_29;
+const SIDEREAL_QUADRATIC: f64 = 0.000_387_933;
+const SIDEREAL_CUBIC_DIVISOR: f64 = 38_710_000.0;
+const SIDEREAL_CUBIC: f64 = -1.0 / SIDEREAL_CUBIC_DIVISOR;
 
 /// `ν₀` (degrees), wrapped into `[0°, 360°)`. Equation 28.
 #[must_use]
 pub fn mean_sidereal_time(julian_day: f64) -> f64 {
-    let days_since_j2000 = julian_day - 2_451_545.0_f64;
-    let jc = days_since_j2000 / 36_525.0_f64;
+    sidereal_rotation(julian_day - J2000, julian_day.fract())
+}
+
+pub(crate) fn sidereal_rotation(days_since_j2000: f64, phase: f64) -> f64 {
+    let jc = days_since_j2000 / DAYS_PER_CENTURY;
 
     // `JC² · (C - D · JC)` fuses the two coupled JC corrections.
     let jc_polynomial = (jc * jc).mul_add(
-        (-1.0_f64 / 38_710_000.0).mul_add(jc, 0.000_387_933),
-        280.460_618_37,
+        SIDEREAL_CUBIC.mul_add(jc, SIDEREAL_QUADRATIC),
+        SIDEREAL_ORIGIN,
     );
-    let nu0 = 360.985_647_366_29_f64.mul_add(days_since_j2000, jc_polynomial);
+    // Drop whole turns modulo 360. The fast rotation keeps the UT1 precision
+    // that would be lost in a Julian day of several million days.
+    let rotation = FULL_REVOLUTION_DEGREES.mul_add(phase, jc_polynomial);
+    let nu0 = SIDEREAL_DRIFT.mul_add(days_since_j2000, rotation);
 
     limit_degrees(nu0)
+}
+
+// Keep equation 28 at the sample instant, including the curvature that
+// ordinary event searches approximate by the midnight derivative.
+pub(crate) fn precise_rotation(days: f64, phase: Wide) -> Wide {
+    const SCALE: f64 = 1.0e11;
+    let date = Wide::of(days).plus(phase);
+    let century = date.over(DAYS_PER_CENTURY);
+    let correction =
+        Wide::decimal(SIDEREAL_QUADRATIC, SCALE).plus(century.over(-SIDEREAL_CUBIC_DIVISOR));
+    Wide::decimal(SIDEREAL_ORIGIN, SCALE)
+        .plus(Wide::decimal(SIDEREAL_DRIFT, SCALE).times(date))
+        .plus(phase.scale(FULL_REVOLUTION_DEGREES))
+        .plus(century.times(century).times(correction))
+}
+
+/// Differentiate equation 28 at the day boundary. The rounded rate in
+/// equation A7 can move a transit into the next millisecond.
+pub(crate) fn sidereal_rate(jc: f64) -> f64 {
+    let slope = (3.0_f64 * SIDEREAL_CUBIC).mul_add(jc, 2.0_f64 * SIDEREAL_QUADRATIC);
+    (jc / DAYS_PER_CENTURY).mul_add(slope, FULL_REVOLUTION_DEGREES + SIDEREAL_DRIFT)
 }
 
 /// `ν = ν₀ + Δψ · cos(ε)` (degrees, signed, not wrapped). Equation 29.

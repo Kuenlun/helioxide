@@ -4,12 +4,9 @@
 
 //! Observer, receiving surface and solar position.
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use crate::time::{SpaTimeError, validate_spa_time};
-
-use thiserror::Error;
-
 use crate::{
     SpaDateTime, equation_of_time, geocentric, horizontal, hour_angle, incidence, julian, nutation,
     parallax, sidereal,
@@ -166,27 +163,49 @@ impl Observer {
 }
 
 /// Invalid geographic or atmospheric observer input.
-#[derive(Debug, Clone, PartialEq, Error)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ObserverError {
     /// Latitude is non-finite or outside [-90, 90] degrees.
-    #[error("latitude {0}° must lie in [-90°, 90°] and be finite")]
     InvalidLatitude(f64),
     /// Longitude is non-finite or outside [-180, 180] degrees.
-    #[error("longitude {0}° must lie in [-180°, 180°] and be finite")]
     InvalidLongitude(f64),
     /// Elevation is non-finite.
-    #[error("elevation {0} m must be finite")]
     InvalidElevation(f64),
     /// Pressure is non-finite or outside [0, 5000] millibars.
-    #[error("pressure {0} mbar must lie in [0, 5000] mbar and be finite")]
     InvalidPressure(f64),
     /// Temperature is non-finite or outside (-273, 6000] degrees Celsius.
-    #[error(
-        "temperature {0} °C must lie in (-273, 6000] °C and be finite \
-         (equation 42's denominator 273 + T vanishes at -273 °C)"
-    )]
     InvalidTemperature(f64),
 }
+
+impl fmt::Display for ObserverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLatitude(value) => {
+                write!(f, "latitude {value}° must lie in [-90°, 90°] and be finite")
+            }
+            Self::InvalidLongitude(value) => write!(
+                f,
+                "longitude {value}° must lie in [-180°, 180°] and be finite"
+            ),
+            Self::InvalidElevation(value) => write!(f, "elevation {value} m must be finite"),
+            Self::InvalidPressure(value) => write!(
+                f,
+                "pressure {value} mbar must lie in [0, {}] mbar and be finite",
+                Observer::MAX_PRESSURE_MILLIBARS
+            ),
+            Self::InvalidTemperature(value) => write!(
+                f,
+                "temperature {value} °C must lie in ({floor}, {}] °C and be finite \
+                 (equation 42's denominator {} + T vanishes at {floor} °C)",
+                Observer::MAX_TEMPERATURE_CELSIUS,
+                horizontal::KELVIN_OFFSET_FROM_CELSIUS,
+                floor = Observer::TEMPERATURE_FLOOR_CELSIUS_EXCLUSIVE
+            ),
+        }
+    }
+}
+
+impl Error for ObserverError {}
 
 /// Tilted surface for the angle-of-incidence calculation (section 3.16).
 ///
@@ -249,15 +268,29 @@ impl Default for Surface {
 }
 
 /// Invalid collector orientation.
-#[derive(Debug, Clone, PartialEq, Error)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SurfaceError {
     /// Slope is non-finite or outside [0, 180] degrees.
-    #[error("slope {0}° must lie in [0°, 180°] and be finite")]
     InvalidSlope(f64),
     /// Azimuth rotation is non-finite or outside [-180, 180] degrees.
-    #[error("azimuth rotation {0}° must lie in [-180°, 180°] and be finite")]
     InvalidAzimuthRotation(f64),
 }
+
+impl fmt::Display for SurfaceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSlope(value) => {
+                write!(f, "slope {value}° must lie in [0°, 180°] and be finite")
+            }
+            Self::InvalidAzimuthRotation(value) => write!(
+                f,
+                "azimuth rotation {value}° must lie in [-180°, 180°] and be finite"
+            ),
+        }
+    }
+}
+
+impl Error for SurfaceError {}
 
 /// Solar coordinates and intermediate quantities in report order.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -362,7 +395,7 @@ impl SolarPosition {
     /// # Errors
     /// Returns [`SpaTimeError`] for a UTC date outside the SPA calendar.
     pub fn compute(datetime: &SpaDateTime, observer: Observer) -> Result<Self, SpaTimeError> {
-        let delta_t = crate::delta_t::delta_t_seconds_for_datetime(datetime.datetime());
+        let delta_t = crate::delta_t::spa_delta_t(datetime.utc());
         Self::compute_with_delta_t(datetime, delta_t, observer)
     }
 
@@ -377,15 +410,15 @@ impl SolarPosition {
     ) -> Result<Self, SpaTimeError> {
         let utc = datetime.utc();
         validate_spa_time(utc, delta_t)?;
-        let jd = julian::julian_day_utc(utc, datetime.dut1());
-        let jde = julian::julian_ephemeris_day(jd, delta_t);
-        let jc = julian::julian_century(jd);
-        let jce = julian::julian_ephemeris_century(jde);
+        let ut = julian::julian_parts(utc, datetime.dut1());
+        let tt = ut.add_seconds(delta_t);
+        let jc = ut.century_at(0.0);
+        let jce = tt.century_at(0.0);
         let jme = julian::julian_ephemeris_millennium(jce);
 
         let sun = geocentric::Ephemeris::at(jce);
         let [x0, x1, x2, x3, x4] = nutation::fundamental_arguments(jce);
-        let nu0 = sidereal::mean_sidereal_time(jd);
+        let nu0 = sidereal::sidereal_rotation(ut.days_since_j2000(0.0), ut.phase);
         let nu = sidereal::apparent_sidereal_time(nu0, sun.nutation_longitude, sun.true_obliquity);
         let alpha = sun.right_ascension;
         let delta = sun.declination;
@@ -404,18 +437,18 @@ impl SolarPosition {
         let h_prime =
             hour_angle::topocentric_local_hour_angle(h, topocentric.parallax_in_right_ascension);
 
-        let e0 = horizontal::topocentric_elevation_without_refraction(
+        let projection = horizontal::Projection::horizontal(
             observer.latitude(),
             topocentric.declination,
             h_prime,
         );
+        let e0 = projection.elevation();
         let delta_e =
             horizontal::atmospheric_refraction(e0, observer.pressure(), observer.temperature());
         let e_corrected = horizontal::topocentric_elevation_corrected(e0, delta_e);
         let zenith = horizontal::topocentric_zenith_angle(e0, delta_e);
 
-        let gamma =
-            horizontal::astronomers_azimuth(h_prime, observer.latitude(), topocentric.declination);
+        let gamma = projection.azimuth();
         let gamma_signed = horizontal::astronomers_azimuth_signed(gamma);
         let azimuth = horizontal::topocentric_azimuth_angle(gamma);
 
@@ -428,8 +461,8 @@ impl SolarPosition {
         );
 
         Ok(Self {
-            julian_day: jd,
-            julian_ephemeris_day: jde,
+            julian_day: ut.day(),
+            julian_ephemeris_day: tt.day(),
             julian_century: jc,
             julian_ephemeris_century: jce,
             julian_ephemeris_millennium: jme,
@@ -663,12 +696,54 @@ impl fmt::Display for SolarPosition {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::{Observer, ObserverError, SolarPosition, Surface, SurfaceError};
+    use crate::SpaDateTime;
     use crate::test_fixtures::{
         AZIMUTH, GEOCENTRIC_RIGHT_ASCENSION, LOCAL_HOUR_ANGLE, REFERENCE_DELTA_T_SECONDS,
         REFERENCE_SURFACE_AZIMUTH_ROTATION_DEGREES, REFERENCE_SURFACE_SLOPE_DEGREES,
         TOPOCENTRIC_DECLINATION, TOPOCENTRIC_HOUR_ANGLE, TRUE_OBLIQUITY, ZENITH,
-        assert_display_errors, reference_datetime, reference_observer,
+        assert_display_errors, assert_same_bits, reference_datetime, reference_observer, utc,
     };
+
+    #[test]
+    fn sub_day_precision_selects_the_correct_side_of_the_refraction_cutoff() {
+        // Both instants round to JD 2461120.0. Direct evaluation at 55 decimal digits
+        // puts them ten microseconds to either side of the upper-limb crossing.
+        let observer = Observer::try_new(0.0, 92.690_012_599_991_23, 0.0, 1010.0, 10.0).unwrap();
+        for (dut1, zenith) in [
+            (-1e-5_f64, 90.215_121_978_945_16_f64),
+            (1e-5_f64, 90.833_370_041_675_12_f64),
+        ] {
+            let time = SpaDateTime::new(utc(2026, 3, 20, 12, 0, 0))
+                .try_with_dut1(dut1)
+                .unwrap();
+            let sun = SolarPosition::compute_with_delta_t(&time, 67.0, observer).unwrap();
+            assert!((sun.topocentric_zenith - zenith).abs() < 1e-9_f64);
+        }
+    }
+
+    #[test]
+    fn ephemeris_keeps_refraction_on_the_correct_side_of_the_horizon() {
+        let time = SpaDateTime::new(utc(2000, 3, 19, 2, 50, 10));
+        // Direct evaluation at 224 bits puts these elevations on opposite
+        // sides of the cutoff. Rounding the day first puts both below it.
+        for (longitude, elevation, refraction) in [
+            (
+                -129.150_336_581_173_58_f64,
+                -0.833_369_999_948_247_9_f64,
+                0.618_247_986_52_f64,
+            ),
+            (
+                -129.150_336_580_773_57_f64,
+                -0.833_370_000_051_751_8_f64,
+                0.0_f64,
+            ),
+        ] {
+            let site = Observer::try_new(75.0, longitude, 0.0, 1010.0, 10.0).unwrap();
+            let sun = SolarPosition::compute_with_delta_t(&time, 67.0, site).unwrap();
+            assert!((sun.topocentric_elevation_unrefracted - elevation).abs() < 1e-12_f64);
+            assert!((sun.atmospheric_refraction - refraction).abs() < 1e-11_f64);
+        }
+    }
 
     fn reference_surface() -> Surface {
         Surface::try_new(
@@ -736,10 +811,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn compute_wires_intermediates_to_section_functions() {
         use crate::{
             apparent, equation_of_time, horizontal, incidence, julian, nutation, obliquity,
@@ -751,33 +822,37 @@ mod tests {
         let p =
             SolarPosition::compute_with_delta_t(&dt, REFERENCE_DELTA_T_SECONDS, observer).unwrap();
 
-        let jd = julian::julian_day(&dt);
-        let jde = julian::julian_ephemeris_day(jd, REFERENCE_DELTA_T_SECONDS);
-        let jc = julian::julian_century(jd);
-        let jce = julian::julian_ephemeris_century(jde);
+        // The Appendix A.5 instant is 1,385 days and 27,030 seconds after J2000.
+        let seconds = 27_030.0_f64;
+        let tt = seconds + REFERENCE_DELTA_T_SECONDS;
+        let ut_days = 1_385.0_f64 + seconds / crate::time::SECONDS_PER_DAY;
+        let tt_days = 1_385.0_f64 + tt / crate::time::SECONDS_PER_DAY;
+        let jc = ut_days / julian::DAYS_PER_CENTURY;
+        let jce = tt_days / julian::DAYS_PER_CENTURY;
         let jme = julian::julian_ephemeris_millennium(jce);
-        assert_eq!(p.julian_ephemeris_day, jde);
-        assert_eq!(p.julian_century, jc);
-        assert_eq!(p.julian_ephemeris_century, jce);
-        assert_eq!(p.julian_ephemeris_millennium, jme);
+        assert_same_bits(p.julian_day, julian::julian_day(&dt));
+        assert_same_bits(p.julian_ephemeris_day, julian::J2000 + tt_days);
+        assert_same_bits(p.julian_century, jc);
+        assert_same_bits(p.julian_ephemeris_century, jce);
+        assert_same_bits(p.julian_ephemeris_millennium, jme);
 
         let [x0, x1, x2, x3, x4] = nutation::fundamental_arguments(jce);
-        assert_eq!(p.mean_elongation_moon_sun, x0);
-        assert_eq!(p.mean_anomaly_sun, x1);
-        assert_eq!(p.mean_anomaly_moon, x2);
-        assert_eq!(p.argument_latitude_moon, x3);
-        assert_eq!(p.ascending_longitude_moon, x4);
+        assert_same_bits(p.mean_elongation_moon_sun, x0);
+        assert_same_bits(p.mean_anomaly_sun, x1);
+        assert_same_bits(p.mean_anomaly_moon, x2);
+        assert_same_bits(p.argument_latitude_moon, x3);
+        assert_same_bits(p.ascending_longitude_moon, x4);
 
-        assert_eq!(
+        assert_same_bits(
             p.mean_obliquity_arcseconds,
             obliquity::mean_obliquity_of_ecliptic_arcseconds(jme),
         );
 
         let r = p.earth_radius_vector;
-        assert_eq!(p.aberration_correction, apparent::aberration_correction(r));
-        assert_eq!(
+        assert_same_bits(p.aberration_correction, apparent::aberration_correction(r));
+        assert_same_bits(
             p.equatorial_horizontal_parallax,
-            parallax::equatorial_horizontal_parallax(r)
+            parallax::equatorial_horizontal_parallax(r),
         );
 
         let xi = parallax::equatorial_horizontal_parallax(r);
@@ -789,9 +864,9 @@ mod tests {
             observer.latitude(),
             observer.elevation(),
         );
-        assert_eq!(
+        assert_same_bits(
             p.parallax_in_right_ascension,
-            topocentric.parallax_in_right_ascension
+            topocentric.parallax_in_right_ascension,
         );
 
         let e0 = horizontal::topocentric_elevation_without_refraction(
@@ -801,20 +876,20 @@ mod tests {
         );
         let delta_e =
             horizontal::atmospheric_refraction(e0, observer.pressure(), observer.temperature());
-        assert_eq!(p.topocentric_elevation_unrefracted, e0);
-        assert_eq!(p.atmospheric_refraction, delta_e);
-        assert_eq!(
+        assert_same_bits(p.topocentric_elevation_unrefracted, e0);
+        assert_same_bits(p.atmospheric_refraction, delta_e);
+        assert_same_bits(
             p.topocentric_elevation_corrected,
             horizontal::topocentric_elevation_corrected(e0, delta_e),
         );
 
-        assert_eq!(
+        assert_same_bits(
             p.astronomers_azimuth_signed,
             horizontal::astronomers_azimuth_signed(p.astronomers_azimuth),
         );
 
         let surface = reference_surface();
-        assert_eq!(
+        assert_same_bits(
             p.surface_incidence(surface),
             incidence::surface_incidence_angle(
                 p.topocentric_zenith,
@@ -825,7 +900,7 @@ mod tests {
         );
 
         let m = equation_of_time::sun_mean_longitude(jme);
-        assert_eq!(
+        assert_same_bits(
             p.equation_of_time,
             equation_of_time::equation_of_time(
                 m,
@@ -842,52 +917,40 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn observer_constants_match_published_references() {
-        assert_eq!(
+        assert_same_bits(
             Observer::REFERENCE_PRESSURE_MILLIBARS,
             crate::horizontal::STANDARD_PRESSURE_MILLIBARS,
         );
-        assert_eq!(Observer::REFERENCE_PRESSURE_MILLIBARS, 1_010.0_f64);
-        assert_eq!(
+        assert_same_bits(Observer::REFERENCE_PRESSURE_MILLIBARS, 1_010.0_f64);
+        assert_same_bits(
             Observer::REFERENCE_TEMPERATURE_CELSIUS,
             crate::horizontal::REFERENCE_TEMPERATURE_KELVIN
                 - crate::horizontal::KELVIN_OFFSET_FROM_CELSIUS,
         );
-        assert_eq!(Observer::REFERENCE_TEMPERATURE_CELSIUS, 10.0_f64);
-        assert_eq!(Observer::ISA_PRESSURE_MILLIBARS, 1_013.25_f64);
-        assert_eq!(Observer::ISA_TEMPERATURE_CELSIUS, 15.0_f64);
+        assert_same_bits(Observer::REFERENCE_TEMPERATURE_CELSIUS, 10.0_f64);
+        assert_same_bits(Observer::ISA_PRESSURE_MILLIBARS, 1_013.25_f64);
+        assert_same_bits(Observer::ISA_TEMPERATURE_CELSIUS, 15.0_f64);
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn observer_try_with_reference_atmosphere_uses_paper_constants() {
         let obs = Observer::try_with_reference_atmosphere(38.346_02, -0.490_68, 3.0).unwrap();
-        assert_eq!(obs.latitude(), 38.346_02_f64);
-        assert_eq!(obs.longitude(), -0.490_68_f64);
-        assert_eq!(obs.elevation(), 3.0_f64);
-        assert_eq!(obs.pressure(), Observer::REFERENCE_PRESSURE_MILLIBARS);
-        assert_eq!(obs.temperature(), Observer::REFERENCE_TEMPERATURE_CELSIUS);
+        assert_same_bits(obs.latitude(), 38.346_02_f64);
+        assert_same_bits(obs.longitude(), -0.490_68_f64);
+        assert_same_bits(obs.elevation(), 3.0_f64);
+        assert_same_bits(obs.pressure(), Observer::REFERENCE_PRESSURE_MILLIBARS);
+        assert_same_bits(obs.temperature(), Observer::REFERENCE_TEMPERATURE_CELSIUS);
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn observer_try_at_sea_level_isa_uses_isa_constants() {
         let obs = Observer::try_at_sea_level_isa(40.0, -3.0).unwrap();
-        assert_eq!(obs.latitude(), 40.0_f64);
-        assert_eq!(obs.longitude(), -3.0_f64);
-        assert_eq!(obs.elevation(), 0.0_f64);
-        assert_eq!(obs.pressure(), Observer::ISA_PRESSURE_MILLIBARS);
-        assert_eq!(obs.temperature(), Observer::ISA_TEMPERATURE_CELSIUS);
+        assert_same_bits(obs.latitude(), 40.0_f64);
+        assert_same_bits(obs.longitude(), -3.0_f64);
+        assert_same_bits(obs.elevation(), 0.0_f64);
+        assert_same_bits(obs.pressure(), Observer::ISA_PRESSURE_MILLIBARS);
+        assert_same_bits(obs.temperature(), Observer::ISA_TEMPERATURE_CELSIUS);
     }
 
     #[test]
@@ -903,30 +966,22 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn observer_temperature_floor_matches_equation_42_offset() {
-        assert_eq!(
+        assert_same_bits(
             Observer::TEMPERATURE_FLOOR_CELSIUS_EXCLUSIVE,
             -crate::horizontal::KELVIN_OFFSET_FROM_CELSIUS,
         );
-        assert_eq!(Observer::TEMPERATURE_FLOOR_CELSIUS_EXCLUSIVE, -273.0_f64);
+        assert_same_bits(Observer::TEMPERATURE_FLOOR_CELSIUS_EXCLUSIVE, -273.0_f64);
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn observer_try_new_round_trips_through_accessors() {
         let obs = Observer::try_new(39.742_476, -105.1786, 1830.14, 820.0, 11.0).unwrap();
-        assert_eq!(obs.latitude(), 39.742_476_f64);
-        assert_eq!(obs.longitude(), -105.178_6_f64);
-        assert_eq!(obs.elevation(), 1_830.14_f64);
-        assert_eq!(obs.pressure(), 820.0_f64);
-        assert_eq!(obs.temperature(), 11.0_f64);
+        assert_same_bits(obs.latitude(), 39.742_476_f64);
+        assert_same_bits(obs.longitude(), -105.178_6_f64);
+        assert_same_bits(obs.elevation(), 1_830.14_f64);
+        assert_same_bits(obs.pressure(), 820.0_f64);
+        assert_same_bits(obs.temperature(), 11.0_f64);
     }
 
     #[test]
@@ -1061,14 +1116,10 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn surface_try_new_round_trips_through_accessors() {
         let surface = Surface::try_new(30.0, -10.0).unwrap();
-        assert_eq!(surface.slope(), 30.0_f64);
-        assert_eq!(surface.azimuth_rotation(), -10.0_f64);
+        assert_same_bits(surface.slope(), 30.0_f64);
+        assert_same_bits(surface.azimuth_rotation(), -10.0_f64);
     }
 
     #[test]
@@ -1115,14 +1166,10 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "These cases require exact preservation of stored values or exact boundary results."
-    )]
     fn surface_horizontal_and_default_are_equivalent() {
         let h = Surface::horizontal();
-        assert_eq!(h.slope(), 0.0_f64);
-        assert_eq!(h.azimuth_rotation(), 0.0_f64);
+        assert_same_bits(h.slope(), 0.0_f64);
+        assert_same_bits(h.azimuth_rotation(), 0.0_f64);
         assert_eq!(Surface::default(), h);
     }
 

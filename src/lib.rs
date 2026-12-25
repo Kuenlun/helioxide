@@ -24,6 +24,7 @@ pub mod sidereal;
 pub mod solar_time;
 pub mod spa;
 pub mod time;
+mod wide;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
