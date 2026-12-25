@@ -11,19 +11,52 @@ use core::ops::Sub;
 use std::io::{self, Write};
 
 const HALF_DAY_SECONDS: i64 = 12 * 60 * 60;
+const DIRECTION_STEP_SECONDS: i64 = 60;
 
-fn sample(event: ZonedDateTime, site: Observer, delta_t: f64, shift: i64) -> Option<(f64, f64)> {
-    let seconds = event.unix_seconds.checked_add(shift)?;
-    let time = SpaDateTime::from_unix(seconds, event.local.nanosecond, TimeZone::Fixed(0)).ok()?;
-    let position = SolarPosition::compute_with_delta_t(time, delta_t, site).ok()?;
-    let altitude = sun_altitude_at_event(
-        site.latitude(), position.geocentric_declination.get(), position.observer_local_hour_angle.get(),
-    );
-    let hour = helioxide::ephemeris::signed_angle(position.observer_local_hour_angle.get());
-    if !altitude.is_finite() || !hour.is_finite() {
-        return None;
+#[derive(Clone, Copy)]
+struct Observation {
+    site: Observer,
+    delta_t: f64,
+    dut1: f64,
+}
+
+impl Observation {
+    fn sample(self, event: ZonedDateTime, shift: i64) -> Option<(f64, f64)> {
+        let seconds = event.unix_seconds.checked_add(shift)?;
+        let utc = SpaDateTime::from_unix(seconds, event.local.nanosecond, TimeZone::Fixed(0)).ok()?;
+        let time = utc.try_with_dut1(self.dut1).ok()?;
+        let position = SolarPosition::compute_with_delta_t(time, self.delta_t, self.site).ok()?;
+        let altitude = sun_altitude_at_event(
+            self.site.latitude(), position.geocentric_declination.get(), position.observer_local_hour_angle.get(),
+        );
+        let hour = helioxide::ephemeris::signed_angle(position.observer_local_hour_angle.get());
+        if !altitude.is_finite() || !hour.is_finite() {
+            return None;
+        }
+        Some((altitude.sub(HORIZON), hour))
     }
-    Some((altitude.sub(HORIZON), hour))
+
+    fn crossing_residual(
+        self, event: ZonedDateTime, transit: ZonedDateTime, high_latitude: bool, rising: bool,
+    ) -> Option<f64> {
+        let (residual, hour) = self.sample(event, 0)?;
+        if high_latitude {
+            // Seasonal motion can reverse the usual relation between hour angle and direction.
+            let before = self.sample(event, -DIRECTION_STEP_SECONDS)?.0;
+            let after = self.sample(event, DIRECTION_STEP_SECONDS)?.0;
+            let correct = if rising { before < after } else { before > after };
+            if !correct {
+                return None;
+            }
+        } else if rising {
+            if !(hour < 0.0 && event.unix_seconds < transit.unix_seconds) {
+                return None;
+            }
+        } else if !(hour > 0.0 && event.unix_seconds > transit.unix_seconds) {
+            return None;
+        }
+        Some(residual.abs())
+    }
 }
 
 // A sign change separated from the model's uncertainty requires a crossing.
@@ -36,7 +69,13 @@ fn must_rise(before: f64, transit: f64, after: f64) -> bool {
 fn check(day: i64, high_latitude: bool) -> Option<(f64, f64, f64)> {
     let date = Date::from_day_number(day)?;
     let noon = DateTime { date, hour: 12, minute: 0, second: 0, nanosecond: 0 };
-    let time = SpaDateTime::new(noon).ok()?;
+    // Keep the transit well inside the UTC day while varying its phase.
+    let (longitude, dut1) = if high_latitude {
+        (f64::rounded_from(day.rem_euclid(301)).sub(150.0), if day % 8 < 4 { 0.9 } else { -0.9 })
+    } else {
+        (0.0, 0.0)
+    };
+    let time = SpaDateTime::try_new(noon, TimeZone::Fixed(0), dut1).ok()?;
     let (latitude, delta_t) = if high_latitude {
         // A stride coprime to the grid size visits every millidegree up to both poles.
         const STRIDE: i64 = 7919;
@@ -48,38 +87,30 @@ fn check(day: i64, high_latitude: bool) -> Option<(f64, f64, f64)> {
     } else {
         (f64::rounded_from(day.rem_euclid(121)).sub(60.0), time.delta_t_seconds().ok()?.get())
     };
-    let site = Observer::try_at_sea_level_isa(latitude, 0.0).ok()?;
+    let site = Observer::try_at_sea_level_isa(latitude, longitude).ok()?;
+    let observation = Observation { site, delta_t, dut1 };
     let sun = SolarPosition::compute_with_delta_t(time, delta_t, site).ok()?;
     let events = SolarDay::compute_with_delta_t(time, delta_t, site).ok()?;
     if !events.transit.local.date.same(date) {
         return None;
     }
-    let (height, transit) = sample(events.transit, site, delta_t, 0)?;
+    let (height, transit) = observation.sample(events.transit, 0)?;
     if events.sunrise.is_none() || events.sunset.is_none() {
         if !high_latitude {
             return None;
         }
-        let before = sample(events.transit, site, delta_t, -HALF_DAY_SECONDS)?.0;
-        let after = sample(events.transit, site, delta_t, HALF_DAY_SECONDS)?.0;
+        let before = observation.sample(events.transit, -HALF_DAY_SECONDS)?.0;
+        let after = observation.sample(events.transit, HALF_DAY_SECONDS)?.0;
         if (events.sunrise.is_none() && must_rise(before, height, after))
             || (events.sunset.is_none() && must_rise(after, height, before)) {
             return None;
         }
     }
     let mut horizon = 0.0_f64;
-    if let Some(rise) = events.sunrise {
-        let (residual, hour) = sample(rise, site, delta_t, 0)?;
-        if !high_latitude && !(hour < 0.0 && rise.unix_seconds < events.transit.unix_seconds) {
-            return None;
+    for (event, rising) in [(events.sunrise, true), (events.sunset, false)] {
+        if let Some(time) = event {
+            horizon = horizon.max(observation.crossing_residual(time, events.transit, high_latitude, rising)?);
         }
-        horizon = residual.abs();
-    }
-    if let Some(set) = events.sunset {
-        let (residual, hour) = sample(set, site, delta_t, 0)?;
-        if !high_latitude && !(hour > 0.0 && set.unix_seconds > events.transit.unix_seconds) {
-            return None;
-        }
-        horizon = horizon.max(residual.abs());
     }
     Some((horizon, transit.abs(), sun.equation_of_time.get().abs()))
 }

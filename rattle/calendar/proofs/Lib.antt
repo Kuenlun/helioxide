@@ -134,6 +134,13 @@ impl-DateTime-from_unix-returns-clause-exact it t =
         (grind default_tactic)
         (λ pa pb. unique_stamp _ t pa.0 pb.0 (pa.1 ∙ sym pb.1) (pa.2 ∙ sym pb.2))
 
+pub impl-DateTime-from_julian_day-returns-clause-ieee {𝓁} :
+    needs.impl-DateTime-from_julian_day-returns-clause-ieee-goal {𝓁}
+impl-DateTime-from_julian_day-returns-clause-ieee it t ok =
+    (it.add-shifted.result, it.floor-day.result, it.sub.result, it.mul.result, it.round.result,
+        grind_qf, grind_qf, grind_qf, grind_qf, grind_qf,
+        grind_qf (((it.from_unix.ensures.exact t).0 ok).1))
+
 pub impl-DateTime-fraction-returns-clause-ieee {𝓁} : needs.impl-DateTime-fraction-returns-clause-ieee-goal {𝓁}
 impl-DateTime-fraction-returns-clause-ieee it f ok =
     let clock = (it.seconds_in_day.ensures.exact _).0 it.in_ok-seconds_in_day.is in

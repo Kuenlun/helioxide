@@ -9,9 +9,9 @@ from Rattle.helioxide.types use
     types-RIGHT_ANGLE, types-HALF_TURN, types-FULL_TURN, types-MAX_PRESSURE, types-MAX_TEMPERATURE,
     types-TEMPERATURE_FLOOR, position-SolarPosition, solar_time-SolarDay,
     ephemeris-J2000, ephemeris-DAYS_PER_CENTURY
-from RattleGenerated.Prelude use Some, pos, ℤ, ◌*ℤ◌
+from RattleGenerated.Prelude use Some, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌, ◌<ℤ◌
 use Rattle.calendar.specs as civil
-from Rattle.calendar.types use DateTime, NANOS_PER_SECOND, SECONDS_PER_DAY
+from Rattle.calendar.types use Date, DateTime, NANOS_PER_SECOND, SECONDS_PER_DAY, UNIX_EPOCH_DAY
 from Rattle.core.specs.Numbers.F64 use abs, forget_nan_bits, rounded, zero
 from Rattle.core.specs.Numbers.F64.Operators use IsProduct, IsSum, IsDifference, IsQuotient, IsNegation
 from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed
@@ -47,6 +47,17 @@ Slope x = (le zero x ≡ true) × (le x (rounded types-HALF_TURN) ≡ true)
 
 abbrev pub Direction : Float → Type 0
 Direction x = (le zero x ≡ true) × (lt x (rounded types-FULL_TURN) ≡ true)
+
+abbrev pub DeltaT : Float → Type 0
+DeltaT seconds = le (abs seconds) (rounded SECONDS_PER_DAY) ≡ true
+
+-- Only the offset at the input instant identifies its local date. The offset
+-- at transit may differ after a clock change.
+abbrev pub OnLocalDate : DateTime → ℤ → Date → Type 0
+OnLocalDate utc offset date =
+    let midnight = (civil.number date -ℤ UNIX_EPOCH_DAY) *ℤ SECONDS_PER_DAY in
+    let instant = civil.seconds utc +ℤ offset in
+    (midnight ≤ℤ instant) × (instant <ℤ midnight +ℤ SECONDS_PER_DAY)
 
 -- Specify each rounding before the fractional day meets the large day number.
 abbrev pub Terrestrial : Float → Float → Float → Type 0

@@ -19,9 +19,21 @@ pub types-impl-Finite-get-returns-clause-encoding {𝓁} :
 types-impl-Finite-get-returns-clause-encoding known =
     grind_qf (finite_encoding known.fields_of-self.value known.ranges-fields_of-self.self-value.0)
 
+pub time-impl-SpaDateTime-a-try_new-returns-clause-fixed {𝓁} :
+    needs.time-impl-SpaDateTime-a-try_new-returns-clause-fixed-goal {𝓁}
+time-impl-SpaDateTime-a-try_new-returns-clause-fixed known t s ok zone =
+    grind_qf only ((known.try_with_dut1.ensures.value t).0 ok,
+        known.offset-offset.ensures.fixed s _ zone known.in-Some-offset.is)
+
 pub time-impl-SpaDateTime-a-datetime-returns {𝓁} : needs.time-impl-SpaDateTime-a-datetime-returns-goal {𝓁}
 time-impl-SpaDateTime-a-datetime-returns known t =
-    grind_qf ((known.unix_seconds.ensures.exact known.in_ok-seconds.field-0).0, known.project.ensures.value t)
+    grind_qf ((known.unix_seconds.ensures.exact known.in_ok-seconds.field-0).0, known.at_offset.ensures.value t)
+
+pub time-impl-SpaDateTime-a-datetime-returns-clause-date {𝓁} :
+    needs.time-impl-SpaDateTime-a-datetime-returns-clause-date-goal {𝓁}
+time-impl-SpaDateTime-a-datetime-returns-clause-date known t ok =
+    let local = known.at_offset.ensures.value t (grind only (known.ok_or.ensures.value, ok)) in
+    grind_qf (local.3, local.4, (known.unix_seconds.ensures.exact known.in_ok-seconds.field-0).0)
 
 pub time-impl-ZonedDateTime-midnight-returns {𝓁} : needs.time-impl-ZonedDateTime-midnight-returns-goal {𝓁}
 time-impl-ZonedDateTime-midnight-returns known =

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Report sunrise or sunset near the poles when seasonal motion carries the Sun across the horizon beyond a daily minimum.
+
 ## [0.1.0-alpha.1] - 2026-12-25
 
 This first experimental release runs on x86-64-v3 Linux. Install the system time zone database (`tzdata`), verify the archive with `sha256sum -c SHA256SUMS`, then extract it and run `./helioxide-rattle` from the extracted directory.

@@ -12,10 +12,11 @@ from RattleGenerated.Prelude use
 from native.List use length, get_or
 from std.List use List
 from RattleIeee.Compare use lt, eq
-from RattleIeee.Arithmetic use mul_add
+from RattleIeee.Arithmetic use mul_add, ties_away, to_whole, toward_negative
 from RattleIeee.Float use Float, fin, with_sign, binary64
 from Rattle.core.specs.Numbers.F64 use rounded, zero, forget_nan_bits
-from Rattle.core.specs.Numbers.F64.Operators use IsSum, IsDifference, IsQuotient
+from Rattle.core.specs.Numbers.F64.Operators use IsSum, IsDifference, IsProduct, IsQuotient
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed
 from Rattle.core.specs.Numbers.F64.Plain use is_finite
 from std.Bool use false, true
 from RattleIntegers.Integer use leb_ℤ, neg_ℤ, negsuc, ◌%ℤ◌, ◌/ℤ◌
@@ -126,6 +127,17 @@ UnixParts seconds dut1 noon phase =
 abbrev pub JulianDay : DateTime → Float → Float → Type 0
 JulianDay t dut1 value =
     (noon : Float) × (phase : Float) × CivilParts t dut1 noon phase × IsSum binary64 noon phase value
+
+-- Apply the midnight carry after rounding the fractional day to seconds.
+abbrev pub JulianSecond : Float → DateTime → Type 0
+JulianSecond jd t =
+    (shifted : Float) × (day : Float) × (part : Float) × (scaled : Float) × (whole : Float) ×
+    IsSum binary64 jd (fin false 1 (negsuc 0)) shifted ×
+    (forget_nan_bits day ≡ to_whole toward_negative binary64 shifted) ×
+    IsDifference binary64 shifted day part ×
+    IsProduct binary64 part (rounded SECONDS_PER_DAY) scaled ×
+    (forget_nan_bits whole ≡ to_whole ties_away binary64 scaled) ×
+    (seconds t ≡ (float_as_signed 64 day -ℤ UNIX_EPOCH_DAY) *ℤ SECONDS_PER_DAY +ℤ float_as_signed 64 whole)
 
 abbrev pub Finite : Float → Type 0
 Finite x = is_finite x ≡ true

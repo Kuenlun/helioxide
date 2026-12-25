@@ -52,7 +52,8 @@ impl SolarPosition {
         ensures { (p : _) → result ≡ Ok p → specs.Coordinates p }
         ensures corrections { (p : _) → result ≡ Ok p → specs.Corrections p }
         ensures epoch {
-            (p : _) → result ≡ Ok p → (delta_t : _) × specs.Epoch datetime.utc datetime.dut1 delta_t p
+            (p : _) → result ≡ Ok p → (delta_t : _) × specs.DeltaT delta_t ×
+            specs.Epoch datetime.utc datetime.dut1 delta_t p
         }
     {
         Self::compute_with_delta_t(datetime, datetime.delta_t_seconds()?.get(), observer)
@@ -63,6 +64,7 @@ impl SolarPosition {
     ) -> Result<Self, SpaTimeError>
         ensures { (p : _) → result ≡ Ok p → specs.Coordinates p }
         ensures corrections { (p : _) → result ≡ Ok p → specs.Corrections p }
+        ensures delta { (p : _) → result ≡ Ok p → specs.DeltaT delta_t }
         ensures epoch {
             (p : _) → result ≡ Ok p → specs.Epoch datetime.utc datetime.dut1 delta_t p
         }

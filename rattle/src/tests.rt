@@ -249,6 +249,53 @@ fn altitude(event: ZonedDateTime, site: Observer, shift: i64) -> Option<f64> {
 }
 
 #[test]
+fn civil_day_events_span_the_calendar_reform_and_julian_leap_days()
+    panics_only_if { ⊤ }
+{
+    let site = Observer::try_at_sea_level_isa(40.0, 30.0).ok().unwrap();
+    for instant in [
+        utc(-1000, 2, 29, 12), utc(1500, 2, 29, 12), utc(1500, 3, 1, 12),
+        utc(1582, 10, 4, 12), utc(1582, 10, 15, 12),
+    ] {
+        let time = SpaDateTime::try_new(instant, TimeZone::Fixed(7200), 0.6).ok().unwrap();
+        let position = SolarPosition::compute(time, site).ok().unwrap();
+        let day = SolarDay::compute(time, site).ok().unwrap();
+        for event in [day.sunrise.unwrap(), day.transit, day.sunset.unwrap()] {
+            assert!(event.local.date.same(instant.date));
+        }
+        let uncorrected = time.try_with_dut1(0.0).ok().unwrap();
+        let baseline = SolarPosition::compute(uncorrected, site).ok().unwrap();
+        let delay = position.observer_local_hour_angle.get().sub(baseline.observer_local_hour_angle.get());
+        assert!(delay > 0.0024 && delay < 0.0026);
+        let noon = SolarDay::compute(uncorrected, site).ok().unwrap().transit;
+        let difference = noon.unix_seconds.checked_sub(day.transit.unix_seconds).unwrap();
+        let nanos = difference.checked_mul(calendar::NANOS_PER_SECOND as i64).unwrap()
+            .checked_add(noon.local.nanosecond as i64).unwrap()
+            .checked_sub(day.transit.local.nanosecond as i64).unwrap();
+        assert!(nanos.abs_diff(600_000_000) < 1000);
+    }
+}
+
+#[test]
+fn seasonal_motion_can_cross_the_horizon_beyond_the_daily_minimum()
+    panics_only_if { ⊤ }
+{
+    for (year, day, latitude, longitude, rising) in [
+        (2026, 18, 89.935, 90.0, true),
+        (2024, 22, -89.935, 0.0, false),
+    ] {
+        let time = SpaDateTime::new(utc(year, 3, day, 12)).ok().unwrap();
+        let site = Observer::try_at_sea_level_isa(latitude, longitude).ok().unwrap();
+        let events = SolarDay::compute_with_delta_t(time, 69.1, site).ok().unwrap();
+        assert_eq!(events.sunrise.is_some(), rising);
+        assert_eq!(events.sunset.is_some(), !rising);
+        let event = events.sunrise.or(events.sunset).unwrap();
+        assert_eq!(altitude(event, site, -60).unwrap() < solar_time::HORIZON, rising);
+        assert_eq!(altitude(event, site, 60).unwrap() > solar_time::HORIZON, rising);
+    }
+}
+
+#[test]
 fn horizon_crossings_follow_the_actual_daily_ephemeris()
     panics_only_if { ⊤ }
 {
@@ -268,6 +315,37 @@ fn horizon_crossings_follow_the_actual_daily_ephemeris()
             }
         }
     }
+}
+
+#[test]
+fn equatorial_events_wrap_and_correct_in_opposite_directions()
+    panics_only_if { ⊤ }
+{
+    let angle = solar_time::sunrise_sunset_local_hour_angle(0.0, 0.0, 0.0).unwrap();
+    assert!(angle.sub(90.0).abs() < 1e-12);
+    assert!(solar_time::sunrise_sunset_local_hour_angle(80.0, 23.0, solar_time::HORIZON).is_none());
+    assert!(solar_time::approximate_sunrise_time(0.125, angle).sub(0.875).abs() < 1e-14);
+    assert!(solar_time::approximate_sunset_time(0.875, angle).sub(0.125).abs() < 1e-14);
+    assert_eq!(solar_time::delta_t_corrected_event_time(0.875, 21600.0), 1.125);
+    assert_eq!(solar_time::sun_transit_time(0.5, 45.0), 0.375);
+    // At the equinox, one degree of altitude error means four minutes at the equator.
+    for (hour, expected) in [(-90.0, 0.49722222222222223), (90.0, 0.5027777777777778)] {
+        let fraction = solar_time::sunrise_or_sunset_time(0.5, 1.0, 0.0, 0.0, 0.0, hour);
+        assert!(fraction.sub(expected).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn rotation_and_obliquity_use_the_j2000_reference_values()
+    panics_only_if { ⊤ }
+{
+    let sidereal = ephemeris::mean_sidereal_time(2451545.0);
+    assert!(sidereal.sub(280.46061837).abs() < 1e-12);
+    assert!(solar_time::sidereal_time_at_event(sidereal, 0.5).sub(460.95344187).abs() < 1e-12);
+    let obliquity = ephemeris::true_obliquity_of_ecliptic(0.0, 0.001);
+    assert!(obliquity.sub(23.44029111111111).abs() < 1e-12);
+    assert!(horizontal::astronomers_azimuth(-90.0, 0.0, 0.0).sub(270.0).abs() < 1e-12);
+    assert!(horizontal::astronomers_azimuth(90.0, 0.0, 0.0).sub(90.0).abs() < 1e-12);
 }
 
 #[test]
