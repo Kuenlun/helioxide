@@ -4,7 +4,7 @@
 //! Solar transit and its adjacent horizon crossings on the observer's civil day.
 
 use crate::{Finite, Observer, SpaDateTime, SpaTimeError, TimeZone, ZonedDateTime, time};
-use crate::ephemeris::{Ephemeris, Epoch, TURN, signed_angle, unit};
+use crate::ephemeris::{Ephemeris, Epoch, TURN, apply_nutation, signed_angle, unit};
 use calendar::{DateTime, NANOS_PER_SECOND, SECONDS_PER_DAY};
 use core::num::casts::FloatCast;
 use core::ops::{Add, Div, Mul, Sub};
@@ -28,6 +28,8 @@ const SEARCH_RADIUS: f64 = 0.75;
 const NOON_MARGIN_DEGREES: f64 = 8.0;
 const MAX_TRANSIT_RESIDUAL_DEGREES: f64 = 1e-7;
 const MAX_HORIZON_RESIDUAL_SINE: f64 = 1e-9;
+// The rounded sine of the SPA horizon in radians, checked by certify.py.
+const HORIZON_SINE: f64 = -0.014544537537952037;
 pub const SPA_UNCERTAINTY_DEGREES: f64 = 0.0003;
 const GOLDEN_RATIO_INVERSE: f64 = 0.6180339887498949;
 
@@ -125,7 +127,7 @@ fn crossing_datetime(
         Some(value) => {
             check_solution(
                 value.fraction.sub(model.center), SEARCH_RADIUS.add(NOON_MARGIN_DEGREES.div(TURN)),
-                model.altitude(value.fraction).sub(model.horizon), MAX_HORIZON_RESIDUAL_SINE,
+                model.altitude(value.fraction).sub(HORIZON_SINE), MAX_HORIZON_RESIDUAL_SINE,
             )?;
             Ok((
                 Some(event_datetime(start, zone, value.fraction)?),
@@ -268,7 +270,6 @@ struct EventModel {
     mean_alpha: Interpolation,
     delta: Interpolation,
     latitude: (f64, f64),
-    horizon: f64,
     arc: f64,
     longitude: f64,
 }
@@ -277,9 +278,7 @@ fn sample(epoch: Epoch, offset_days: f64) -> (f64, f64) {
     let sun = Ephemeris::at(epoch.ephemeris_century(offset_days));
     // Interpolate α - Δψ cos ε against mean sidereal time. Each sample
     // supplies its own equation of the equinoxes, including across midnight.
-    let mean_alpha = (-sun.nutation_longitude).mul_add(
-        sun.true_obliquity.to_radians().cos(), sun.right_ascension,
-    );
+    let mean_alpha = apply_nutation(sun.right_ascension, -sun.nutation_longitude, sun.cos_obliquity);
     (mean_alpha, sun.declination)
 }
 
@@ -298,8 +297,7 @@ impl EventModel {
         };
         let (a1, d1) = sample(epoch, center);
         let latitude = observer.latitude().to_radians().sin_cos();
-        let horizon = HORIZON.to_radians().sin();
-        let cosine = horizon_cosine(latitude, d1.to_radians().sin_cos(), horizon);
+        let cosine = horizon_cosine(latitude, d1.to_radians().sin_cos(), HORIZON_SINE);
         let arc = unit(cosine).acos().to_degrees().div(TURN);
         // Sample near each crossing. Use the full half-day on polar days
         // and keep separate nodes even for a very short solar arc.
@@ -310,7 +308,7 @@ impl EventModel {
             sidereal, rotation: epoch.sidereal_rate(), center,
             mean_alpha: Interpolation::new(a0, a1, a2, spacing),
             delta: Interpolation::new(d0, d1, d2, spacing),
-            latitude, horizon, arc, longitude,
+            latitude, arc, longitude,
         }
     }
 
@@ -370,7 +368,6 @@ impl EventModel {
 
         let lower = transit.sub(0.5);
         let upper = transit.add(0.5);
-        let horizon = self.horizon;
         // Altitude changes by at most the angular distance on the sphere. At ±12 h
         // bound the departure from the opposite meridian by the linear and
         // quadratic terms of H, and evaluate all three heights near a grazing event.
@@ -378,8 +375,8 @@ impl EventModel {
         let rate = self.rotation.sub(TURN).sub(self.mean_alpha.rate(transit.sub(self.center)));
         let phase = self.mean_alpha.curvature.abs().mul_add(0.125, rate.abs().mul_add(0.5, residual));
         let separated = meridian.sub(residual) > HORIZON && opposite.add(drift).add(phase) < HORIZON;
-        if separated || (self.altitude(lower) < horizon && self.altitude(transit) > horizon
-            && self.altitude(upper) < horizon) {
+        if separated || (self.altitude(lower) < HORIZON_SINE && self.altitude(transit) > HORIZON_SINE
+            && self.altitude(upper) < HORIZON_SINE) {
             let offset = self.arc;
             return (
                 Some(self.refine(lower, transit, transit.sub(offset), true)),
@@ -419,9 +416,9 @@ impl EventModel {
         let start = self.altitude(lower);
         let end = self.altitude(upper);
         let bracketed = if rising {
-            start < self.horizon && end > self.horizon
+            start < HORIZON_SINE && end > HORIZON_SINE
         } else {
-            start > self.horizon && end < self.horizon
+            start > HORIZON_SINE && end < HORIZON_SINE
         };
         if bracketed { Some(self.refine(lower, upper, midpoint(lower, upper), rising)) } else { None }
     }
@@ -431,11 +428,11 @@ impl EventModel {
         let tolerance = TOLERANCE_SECONDS.div(f64::rounded_from(SECONDS_PER_DAY));
         for _ in 0..NEWTON_STEPS {
             let (height, rate) = self.altitude_and_rate(estimate);
-            let residual = height.sub(self.horizon);
+            let residual = height.sub(HORIZON_SINE);
             if residual == 0.0 {
                 return self.coordinates(estimate);
             }
-            if (height < self.horizon) == rising {
+            if (height < HORIZON_SINE) == rising {
                 lower = estimate;
             } else {
                 upper = estimate;
@@ -456,7 +453,7 @@ impl EventModel {
         }
         for _ in 0..REFINEMENT_STEPS {
             let middle = midpoint(lower, upper);
-            if (self.altitude(middle) < self.horizon) == rising {
+            if (self.altitude(middle) < HORIZON_SINE) == rising {
                 lower = middle;
             } else {
                 upper = middle;

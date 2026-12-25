@@ -25,10 +25,12 @@ fn sum(blocks: &[Block], millennia: f64) -> f64 {
 
 // Sum the small periodic terms before adding the much larger mean motion.
 const L1_BASE: f64 = 628331966747.0;
+// Table A4.2 gives L5 = 1 × cos(3.14 + 0 × t), rounded here by certify.py.
+const L5: f64 = -0.9999987317275395;
 
 /// Heliocentric longitude in radians, before normalization.
 pub fn longitude(t: f64) -> f64 {
-    let l = sum(L5, t).mul_add(t, sum(L4, t)).mul_add(t, sum(L3, t));
+    let l = L5.mul_add(t, sum(L4, t)).mul_add(t, sum(L3, t));
     l.mul_add(t, sum(L2, t)).mul_add(t, sum(L1, t).add(L1_BASE)).mul_add(t, sum(L0, t)).div(SCALE)
 }
 
@@ -220,14 +222,6 @@ const L4: &[Block] = &[
         [114.0, 8.0, 1.0, 0.0],
         [3.142, 4.13, 3.84, 0.0],
         [0.0, 6283.08, 12566.15, 0.0],
-    ],
-];
-
-const L5: &[Block] = &[
-    [
-        [1.0, 0.0, 0.0, 0.0],
-        [3.14, 0.0, 0.0, 0.0],
-        [0.0, 0.0, 0.0, 0.0],
     ],
 ];
 

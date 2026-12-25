@@ -40,9 +40,19 @@ pub fn topocentric_equatorial_coordinates(
 ) -> TopocentricEquatorialCoordinates
     ensures { IsSum binary64 ascension result.parallax_in_right_ascension result.right_ascension }
 {
-    let (sin_phi, cos_phi) = latitude.to_radians().sin_cos();
+    topocentric(ascension, declination, hour_angle, parallax, latitude.to_radians().sin_cos(), elevation)
+}
+
+pub(crate) fn topocentric(
+    ascension: f64, declination: f64, hour_angle: f64, parallax: f64, latitude: (f64, f64), elevation: f64,
+) -> TopocentricEquatorialCoordinates
+    ensures { IsSum binary64 ascension result.parallax_in_right_ascension result.right_ascension }
+{
+    let (sin_phi, cos_phi) = latitude;
     let polar = POLAR_RADIUS_FACTOR.mul(sin_phi);
-    let norm = polar.hypot(cos_phi);
+    // The ellipsoid radius lies between the polar factor and one at every latitude.
+    let squared = polar.mul_add(polar, cos_phi.mul(cos_phi));
+    let norm = if squared >= 0.0 { squared.sqrt() } else { f64::NAN };
     let height = elevation.div(EQUATORIAL_RADIUS_METRES);
     let x = height.mul_add(cos_phi, cos_phi.div(norm));
     let y = height.mul_add(sin_phi, POLAR_RADIUS_FACTOR.mul(polar.div(norm)));
@@ -90,8 +100,8 @@ impl Projection {
         }
     }
 
-    pub(crate) fn horizontal(latitude: f64, declination: f64, hour_angle: f64) -> Self {
-        Self::rotate(latitude.to_radians().sin_cos(), declination.to_radians().sin_cos(), hour_angle)
+    pub(crate) fn horizontal(latitude: (f64, f64), declination: f64, hour_angle: f64) -> Self {
+        Self::rotate(latitude, declination.to_radians().sin_cos(), hour_angle)
     }
 
     fn transverse(self) -> f64 {
@@ -108,7 +118,7 @@ impl Projection {
 }
 
 pub fn topocentric_elevation_without_refraction(latitude: f64, declination: f64, hour_angle: f64) -> f64 {
-    Projection::horizontal(latitude, declination, hour_angle).elevation()
+    Projection::horizontal(latitude.to_radians().sin_cos(), declination, hour_angle).elevation()
 }
 
 pub fn atmospheric_refraction(elevation: f64, pressure: f64, temperature: f64) -> f64 {
@@ -144,7 +154,7 @@ pub(crate) fn zenith_from_elevation(corrected: f64) -> f64
 }
 
 pub fn astronomers_azimuth(hour_angle: f64, latitude: f64, declination: f64) -> f64 {
-    Projection::horizontal(latitude, declination, hour_angle).azimuth()
+    Projection::horizontal(latitude.to_radians().sin_cos(), declination, hour_angle).azimuth()
 }
 
 #[inline]

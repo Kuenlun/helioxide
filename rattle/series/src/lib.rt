@@ -14,7 +14,8 @@ use core::simd::{StdFloat, f64x4};
 pub use earth::{latitude, longitude, radius};
 pub use nutation::{arguments, corrections};
 
-type Column = [f64; 4];
+const LANES: usize = 4;
+type Column = [f64; LANES];
 
 #[inline(always)]
 fn lanes(column: Column) -> f64x4 {
