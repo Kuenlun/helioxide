@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased](https://github.com/Kuenlun/helioxide/compare/v0.8.1...HEAD)
 
+## [0.9.0](https://github.com/Kuenlun/helioxide/compare/v0.8.1...v0.9.0) - 2026-12-25
+
+### Added
+
+- [**breaking**] support configurable horizon refraction in Rust ([#121](https://github.com/Kuenlun/helioxide/pull/121))
+
 ## [0.8.1](https://github.com/Kuenlun/helioxide/compare/v0.8.0...v0.8.1) - 2026-12-25
 
 ### Added
