@@ -75,7 +75,7 @@ def reviewed(contents, digest):
 
 
 reviewed(lib + earth + nutation, "738f614e9407b13ed0ab55f4c81c25c7c6d15c5fd8a877fc1a14db32136f9172")
-reviewed(events, "5312e84d70fded4d3c904faac2b90c450a1dd304dc3f5c1710d5cf6e7156c8c3")
+reviewed(events, "2f71e1a6c5251045bbf4dbb1ea5d59fbd0eb2051d02fa2a06207e6c18dae78ab")
 reviewed(calendar, "4603148b50885628e4e13f3197d84dc62a48197fc18269b1851ccdaff731e69c")
 reviewed(delta_t, "04f6e31d8ef4e1597a3337959c2e0c9776afe333d9dade87df111cd8e57566a4")
 reviewed(sky, "e45366159615c8b66a6f3d9bbdf4ab6f8ea11f27375880e2daf2a160bd392451")
@@ -911,6 +911,9 @@ def event_bounds():
         offset = radius + 2 * rho(Q(2))
         a = interpolated(alpha, motion_ra, offset, margin)
         d = interpolated(dec, motion_dec, offset, margin)
+        # A grazing bracket evaluates the sampled coordinates directly.
+        assert alpha.peak <= a.peak and alpha.error <= a.error
+        assert dec.peak <= d.peak and dec.error <= d.error
         hour = sidereal + Bound(TURN / 2) + a
         return Bound(hour.size, hour.error + tail), d
 
@@ -936,10 +939,15 @@ def event_bounds():
     _, ch = sin_cos(Bound(hour.peak))
     height = cp * cd * ch + sp * sd
     target = horizon_sine()
-    residual = binary(decimal(events, "MAX_HORIZON_RESIDUAL_SINE")) + rho(height.peak + target.peak)
+    comparison = rho(height.peak + target.peak)
+    residual = binary(decimal(events, "MAX_HORIZON_RESIDUAL_SINE")) + comparison
     radius = Q("0.999")
     assert (target.peak + residual + height.error) ** 2 + radius**2 < 1
-    angle = (target.error + height.error + residual) * TO_DEGREES.peak / radius
+    # The final residual uses the event's signed hour angle. Enclose the
+    # circular reduction separately from the error in the original angle.
+    reduction = wrap(Bound(hour.peak)).error + rho(TURN)
+    assert TURN / 2 + reduction <= hour.peak
+    angle = (target.error + height.error + residual) * TO_DEGREES.peak / radius + reduction
     uncertainty = displacement + tick_error + angle
     check("horizon residual at the reported instant (deg)", uncertainty, "2.9e-4")
 
@@ -969,6 +977,11 @@ def event_bounds():
     lower_error = delta.error + motion_dec.first * remaining / slow + 4 * rho(TURN)
     guard = literal(decimal(events, "SPA_UNCERTAINTY_DEGREES"))
     assert lower_error < guard.size - guard.error
+    # Projection onto the vertical changes by at most the arc in radians.
+    # At sampled extrema outside this band, interpolation preserves the sign.
+    threshold = guard * TO_RADIANS
+    sine_error = displacement * TO_RADIANS.peak + height.error + target.error + comparison
+    assert sine_error < threshold.size - threshold.error
 
     # At |latitude| <= 60 degrees, the solar rotation stays on the ordinary
     # path. Enclose both uncertainty margins in the solver's separation test.

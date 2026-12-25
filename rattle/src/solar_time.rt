@@ -31,7 +31,8 @@ const MAX_HORIZON_RESIDUAL_SINE: f64 = 1e-9;
 // The rounded sine of the SPA horizon in radians, checked by certify.py.
 const HORIZON_SINE: f64 = -0.014544537537952037;
 pub const SPA_UNCERTAINTY_DEGREES: f64 = 0.0003;
-const GOLDEN_RATIO_INVERSE: f64 = 0.6180339887498949;
+// Three minutes keeps the daily curvature visible above rounding near the pole.
+const TURN_SPACING_SECONDS: f64 = 180.0;
 
 /// Solar noon and its horizon crossings. If a direction occurs twice in one
 /// rotation, the crossing adjacent to the daily maximum takes precedence.
@@ -130,7 +131,7 @@ fn crossing_datetime(
         Some(value) => {
             check_solution(
                 value.fraction.sub(model.center), SEARCH_RADIUS.add(NOON_MARGIN_DEGREES.div(TURN)),
-                model.altitude(value.fraction).sub(HORIZON_SINE), MAX_HORIZON_RESIDUAL_SINE,
+                model.event_sine(value).sub(HORIZON_SINE), MAX_HORIZON_RESIDUAL_SINE,
             )?;
             Ok((
                 Some(event_datetime(start, zone, value.fraction)?),
@@ -269,6 +270,7 @@ struct Event {
 struct HorizonPoint {
     fraction: f64,
     above: bool,
+    direct: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -322,22 +324,38 @@ impl EventModel {
     }
 
     #[inline]
-    fn hour_angle(&self, fraction: f64) -> f64 {
+    fn local_sidereal(&self, fraction: f64) -> f64 {
         self.rotation.mul_add(fraction, self.sidereal).add(self.longitude)
-            .sub(self.mean_alpha.value(fraction.sub(self.center)))
-    }
-
-    fn coordinates(&self, fraction: f64) -> Event {
-        Event {
-            fraction,
-            hour_angle: signed_angle(self.hour_angle(fraction)),
-            declination: self.delta.value(fraction.sub(self.center)),
-        }
     }
 
     #[inline]
-    fn altitude(&self, fraction: f64) -> f64 {
-        self.altitude_and_rate(fraction).0
+    fn hour_angle(&self, fraction: f64) -> f64 {
+        self.local_sidereal(fraction).sub(self.mean_alpha.value(fraction.sub(self.center)))
+    }
+
+    fn coordinates(&self, fraction: f64, direct: Option<Epoch>) -> Event {
+        let (hour, declination) = match direct {
+            Some(epoch) => {
+                let (alpha, delta) = sample(epoch, fraction);
+                (self.local_sidereal(fraction).sub(alpha), delta)
+            }
+            None => (self.hour_angle(fraction), self.delta.value(fraction.sub(self.center))),
+        };
+        Event {
+            fraction,
+            hour_angle: signed_angle(hour),
+            declination,
+        }
+    }
+
+    fn projected_sine(&self, declination: (f64, f64), cos_hour: f64) -> f64 {
+        let (sin_phi, cos_phi) = self.latitude;
+        let (sin_delta, cos_delta) = declination;
+        cos_phi.mul(cos_delta).mul_add(cos_hour, sin_phi.mul(sin_delta))
+    }
+
+    fn event_sine(&self, event: Event) -> f64 {
+        self.projected_sine(event.declination.to_radians().sin_cos(), event.hour_angle.to_radians().cos())
     }
 
     #[inline]
@@ -349,7 +367,7 @@ impl EventModel {
         let delta_rate = self.delta.rate(offset).to_radians();
         let hour_rate = self.rotation.sub(self.mean_alpha.rate(offset)).to_radians();
         let projection = cos_phi.mul(cos_delta);
-        let sine = projection.mul_add(cos_hour, sin_phi.mul(sin_delta));
+        let sine = self.projected_sine((sin_delta, cos_delta), cos_hour);
         let change = cos_phi.mul(sin_delta).mul_add(-cos_hour, sin_phi.mul(cos_delta));
         let rate = projection.mul(sin_hour).mul_add(-hour_rate, delta_rate.mul(change));
         (sine, rate)
@@ -364,11 +382,25 @@ impl EventModel {
     }
 
     fn transit(&self) -> Event {
-        self.coordinates(self.meridian(self.center, 0.0))
+        self.coordinates(self.meridian(self.center, 0.0), None)
     }
 
-    fn point(&self, fraction: f64) -> HorizonPoint {
-        HorizonPoint { fraction, above: self.altitude(fraction) > HORIZON_SINE }
+    fn point(&self, epoch: Epoch, fraction: f64) -> HorizonPoint {
+        let height = self.altitude_and_rate(fraction).0;
+        // Sine changes by at most the angular displacement in radians.
+        if height.sub(HORIZON_SINE).abs() <= SPA_UNCERTAINTY_DEGREES.to_radians() {
+            self.direct_point(epoch, fraction)
+        } else {
+            HorizonPoint { fraction, above: height > HORIZON_SINE, direct: false }
+        }
+    }
+
+    fn direct_sine(&self, epoch: Epoch, fraction: f64) -> f64 {
+        self.event_sine(self.coordinates(fraction, Some(epoch)))
+    }
+
+    fn direct_point(&self, epoch: Epoch, fraction: f64) -> HorizonPoint {
+        HorizonPoint { fraction, above: self.direct_sine(epoch, fraction) > HORIZON_SINE, direct: true }
     }
 
     fn lower_transit(
@@ -378,7 +410,7 @@ impl EventModel {
         let delta = self.delta.value(fraction.sub(self.center));
         let height = latitude.add(delta).abs().sub(90.0);
         if height.sub(HORIZON).abs() > SPA_UNCERTAINTY_DEGREES {
-            return HorizonPoint { fraction, above: height > HORIZON };
+            return HorizonPoint { fraction, above: height > HORIZON, direct: false };
         }
 
         // Adjacent days fit different quadratics. Resolve a close call from
@@ -398,6 +430,7 @@ impl EventModel {
         HorizonPoint {
             fraction: shift.add(phase.sub(parts.1)).add(offset),
             above: latitude.add(delta).abs().sub(90.0) > HORIZON,
+            direct: true,
         }
     }
 
@@ -411,7 +444,9 @@ impl EventModel {
         );
         let meridian = 90.0_f64.sub(latitude.sub(noon.declination).abs());
         let opposite = latitude.add(noon.declination).abs().sub(90.0);
-        if meridian.add(drift) < HORIZON || opposite.sub(drift) > HORIZON {
+        if meridian.add(drift) < HORIZON.sub(SPA_UNCERTAINTY_DEGREES)
+            || opposite.sub(drift) > HORIZON.add(SPA_UNCERTAINTY_DEGREES)
+        {
             return (None, None);
         }
 
@@ -432,38 +467,88 @@ impl EventModel {
             );
         }
 
+        let epoch = Epoch::new(parts, delta_t);
         let lower = self.lower_transit(parts, delta_t, latitude, lower);
         let upper = self.lower_transit(parts, delta_t, latitude, upper);
 
         // At high latitudes the changing declination can leave just one crossing.
         let morning = transit.sub(0.25);
         let evening = transit.add(0.25);
-        let morning_rate = self.altitude_and_rate(morning).1;
-        let evening_rate = self.altitude_and_rate(evening).1;
-        if morning_rate.mul(evening_rate) > 0.0 {
-            return if morning_rate > 0.0 {
-                (self.crossing(lower, upper, true), None)
+        let early = self.altitude_and_rate(morning);
+        let late = self.altitude_and_rate(evening);
+        let (before, center, after) = if let Some((minimum, maximum)) = self.close_turns(epoch, morning, early, false) {
+            (minimum, maximum, upper)
+        } else if let Some((maximum, minimum)) = self.close_turns(epoch, evening, late, true) {
+            (lower, maximum, minimum)
+        } else if early.1.mul(late.1) > 0.0 {
+            return if early.1 > 0.0 {
+                (self.crossing(epoch, lower, upper, true), None)
             } else {
-                (None, self.crossing(lower, upper, false))
+                (None, self.crossing(epoch, lower, upper, false))
             };
-        }
-        let minimum_before = self.extremum(transit.sub(radius), morning, false);
-        let maximum = self.extremum(morning, evening, true);
-        let minimum_after = self.extremum(evening, transit.add(radius), false);
-        // Clip each search at its lower transit. Seasonal drift can put two
-        // crossings on one side, with the primary one next to the daily maximum.
-        let before = if minimum_before > lower.fraction { self.point(minimum_before) } else { lower };
-        let center = self.point(maximum);
-        let after = if minimum_after < upper.fraction { self.point(minimum_after) } else { upper };
+        } else {
+            (
+                self.minimum(epoch, lower, morning),
+                self.bracket(epoch, morning, evening, true),
+                self.minimum(epoch, upper, evening),
+            )
+        };
+
+        // Seasonal drift can put two crossings on the same side of transit.
+        // Prefer those adjacent to the maximum, including on three-event days.
         (
-            self.crossing(before, center, true).or_else(|| self.crossing(after, upper, true)),
-            self.crossing(center, after, false).or_else(|| self.crossing(lower, before, false)),
+            self.crossing(epoch, before, center, true).or_else(|| self.crossing(epoch, after, upper, true)),
+            self.crossing(epoch, center, after, false).or_else(|| self.crossing(epoch, lower, before, false)),
         )
     }
 
-    fn crossing(&self, lower: HorizonPoint, upper: HorizonPoint, rising: bool) -> Option<Event> {
+    // When the seasonal and rotational rates cancel, the maximum and minimum
+    // can be seconds apart. A cubic through four direct samples separates
+    // the two turning points. Only the ephemeris decides their horizon sides.
+    fn close_turns(
+        &self, epoch: Epoch, quarter: f64, motion: (f64, f64), maximum_first: bool,
+    ) -> Option<(HorizonPoint, HorizonPoint)> {
+        let margin = SPA_UNCERTAINTY_DEGREES.to_radians();
+        if motion.0.sub(HORIZON_SINE).abs() > margin || motion.1.abs() > margin {
+            return None;
+        }
+        let step = TURN_SPACING_SECONDS.div(f64::rounded_from(SECONDS_PER_DAY));
+        let a = self.direct_sine(epoch, step.mul_add(-2.0, quarter));
+        let b = self.direct_sine(epoch, quarter.sub(step));
+        let c = self.direct_sine(epoch, quarter.add(step));
+        let d = self.direct_sine(epoch, step.mul_add(2.0, quarter));
+        // At offsets -2, -1, 1, 2 the cubic's derivative, scaled by 12, is
+        // quadratic * x² - 2 * middle * x + constant.
+        let inner = c.sub(b);
+        let outer = d.sub(a);
+        let quadratic = inner.mul_add(-2.0, outer).mul(3.0);
+        let middle = b.sub(a).sub(d.sub(c)).mul(2.0);
+        let constant = inner.mul_add(8.0, -outer);
+        let discriminant = middle.mul_add(middle, (-quadratic).mul(constant));
+        let gap = if discriminant > 0.0 { discriminant.sqrt() } else { 0.0 };
+        // Keep both probes inside the samples. This also excludes a zero divisor.
+        if middle.abs().add(gap) >= quadratic.abs().mul(2.0) {
+            return None;
+        }
+        let center = middle.div(quadratic);
+        let radius = gap.div(quadratic.abs());
+        let first = self.direct_point(epoch, center.sub(radius).mul_add(step, quarter));
+        let last = if first.above == maximum_first {
+            self.direct_point(epoch, center.add(radius).mul_add(step, quarter))
+        } else {
+            first
+        };
+        Some((first, last))
+    }
+
+    fn crossing(&self, epoch: Epoch, lower: HorizonPoint, upper: HorizonPoint, rising: bool) -> Option<Event> {
         if lower.above == rising || upper.above != rising {
             return None;
+        }
+        // A direct endpoint can bracket a root that the quadratic misses.
+        // Keep the entire search on the ephemeris that established the sign.
+        if lower.direct || upper.direct {
+            return Some(self.bisect(lower.fraction, upper.fraction, rising, Some(epoch)));
         }
         let middle = midpoint(lower.fraction, upper.fraction);
         Some(self.refine(lower.fraction, upper.fraction, middle, rising))
@@ -476,7 +561,7 @@ impl EventModel {
             let (height, rate) = self.altitude_and_rate(estimate);
             let residual = height.sub(HORIZON_SINE);
             if residual == 0.0 {
-                return self.coordinates(estimate);
+                return self.coordinates(estimate, None);
             }
             if (height < HORIZON_SINE) == rising {
                 lower = estimate;
@@ -489,7 +574,7 @@ impl EventModel {
                 let candidate = estimate.sub(residual.div(rate));
                 if candidate >= lower && candidate <= upper {
                     if candidate.sub(estimate).abs() <= tolerance {
-                        return self.coordinates(candidate);
+                        return self.coordinates(candidate, None);
                     }
                     estimate = candidate;
                 } else {
@@ -497,39 +582,52 @@ impl EventModel {
                 }
             }
         }
+        self.bisect(lower, upper, rising, None)
+    }
+
+    fn bisect(&self, mut lower: f64, mut upper: f64, rising: bool, direct: Option<Epoch>) -> Event {
         for _ in 0..REFINEMENT_STEPS {
             let middle = midpoint(lower, upper);
-            if (self.altitude(middle) < HORIZON_SINE) == rising {
+            let event = self.coordinates(middle, direct);
+            if (self.event_sine(event) < HORIZON_SINE) == rising {
                 lower = middle;
             } else {
                 upper = middle;
             }
         }
-        self.coordinates(midpoint(lower, upper))
+        self.coordinates(midpoint(lower, upper), direct)
     }
 
-    fn extremum(&self, mut lower: f64, mut upper: f64, maximum: bool) -> f64 {
-        let ratio = GOLDEN_RATIO_INVERSE;
-        let mut left = ratio.mul_add(lower.sub(upper), upper);
-        let mut right = ratio.mul_add(upper.sub(lower), lower);
-        let mut left_height = self.altitude(left);
-        let mut right_height = self.altitude(right);
+    fn minimum(&self, epoch: Epoch, boundary: HorizonPoint, quarter: f64) -> HorizonPoint {
+        // Search inward only while the altitude is decreasing.
+        let start = boundary.fraction;
+        if !boundary.above || self.altitude_and_rate(start).1.mul(quarter.sub(start)) >= 0.0 {
+            boundary
+        } else if start < quarter {
+            self.bracket(epoch, start, quarter, false)
+        } else {
+            self.bracket(epoch, quarter, start, false)
+        }
+    }
+
+    // Bisect the change of slope. Once a point safely brackets a crossing,
+    // the precise location of the extremum no longer matters.
+    fn bracket(&self, epoch: Epoch, mut lower: f64, mut upper: f64, maximum: bool) -> HorizonPoint {
+        let margin = SPA_UNCERTAINTY_DEGREES.to_radians();
         for _ in 0..REFINEMENT_STEPS {
-            if (left_height < right_height) == maximum {
-                lower = left;
-                left = right;
-                left_height = right_height;
-                right = ratio.mul_add(upper.sub(lower), lower);
-                right_height = self.altitude(right);
+            let fraction = midpoint(lower, upper);
+            let (height, rate) = self.altitude_and_rate(fraction);
+            let clearance = if maximum { height.sub(HORIZON_SINE) } else { HORIZON_SINE.sub(height) };
+            if clearance > margin {
+                return HorizonPoint { fraction, above: maximum, direct: false };
+            }
+            if (rate > 0.0) == maximum {
+                lower = fraction;
             } else {
-                upper = right;
-                right = left;
-                right_height = left_height;
-                left = ratio.mul_add(lower.sub(upper), upper);
-                left_height = self.altitude(left);
+                upper = fraction;
             }
         }
-        midpoint(lower, upper)
+        self.point(epoch, midpoint(lower, upper))
     }
 }
 
