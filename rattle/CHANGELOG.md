@@ -39,6 +39,6 @@ This first experimental release runs on x86-64-v3 Linux. Install the system time
 - Convert UTC, fixed offsets and IANA time zone data across years -2000 through 6000. The calendar accounts for Julian leap years and the Gregorian reform. ([#61](https://github.com/Kuenlun/helioxide/pull/61))
 - Check the compiled programs against their AnTT contracts, reproduce the numerical bounds and test solar events across the supported dates with `./rattle/helioxide check`. ([#63](https://github.com/Kuenlun/helioxide/pull/63))
 
-[Unreleased]: https://github.com/Kuenlun/helioxide/compare/rattle-v0.1.0-alpha.2...58-rattle
+[Unreleased]: https://github.com/Kuenlun/helioxide/compare/rattle-v0.1.0-alpha.2..58-rattle
 [0.1.0-alpha.2]: https://github.com/Kuenlun/helioxide/compare/rattle-v0.1.0-alpha.1...rattle-v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/Kuenlun/helioxide/releases/tag/rattle-v0.1.0-alpha.1
