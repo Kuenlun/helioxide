@@ -4,7 +4,9 @@
 use super::{day_start, offset, posix, DAY, MAX_OFFSET, MIN_OFFSET};
 
 fn recurring(bytes: &[u8], unix_seconds: i64, extended: bool) -> Option<i32> {
-    Some(posix::period(bytes, unix_seconds, extended)?.seconds)
+    let (start, kind) = posix::period(bytes, unix_seconds, extended)?;
+    let period = kind.at(start);
+    if period.defined { Some(period.seconds) } else { None }
 }
 
 const MARCH: i64 = 2_374_102_800;
@@ -253,6 +255,53 @@ fn truncation_and_invalid_indices_are_rejected()
 }
 
 #[test]
+fn malformed_rules_invalidate_historical_lookups()
+    panics_only_if { ⊤ }
+{
+    for version in [b'2', b'3', b'4'] {
+        let mut data = madrid();
+        data[4] = version;
+        data[55] = version;
+        assert_eq!(offset(&data, MARCH), Some(7200));
+        for rule in [b"\nGARBAGE\n".as_slice(), b"\nSTD0DST,M13.5.0,M10.5.0\n"] {
+            let end = 134 + rule.len();
+            data.get_mut(134..end).unwrap().copy_from_slice(rule);
+            assert!(super::parse(&data[..end]).is_none());
+            assert_eq!(offset(&data[..end], MARCH), None);
+        }
+    }
+}
+
+#[test]
+fn future_rule_agrees_with_the_final_time_type()
+    panics_only_if { ⊤ }
+{
+    let mut name = madrid();
+    name[135..138].copy_from_slice(b"BAD");
+    assert!(super::parse(&name).is_none());
+    let mut summer = madrid();
+    summer[117] = 1;
+    assert!(super::parse(&summer).is_none());
+    let mut offset = madrid();
+    offset[113..117].fill(0);
+    assert!(super::parse(&offset).is_none());
+}
+
+#[test]
+fn unspecified_future_preserves_defined_history()
+    panics_only_if { ⊤ }
+{
+    let mut data = madrid();
+    data[125..128].copy_from_slice(b"-00");
+    data[113..117].fill(0);
+    data[134..142].copy_from_slice(b"\n<-00>0\n");
+    let zone = super::parse(&data[..142]).unwrap();
+    assert_eq!(zone.offset(MARCH), Some(7200));
+    assert_eq!(zone.offset(OCTOBER), None);
+    assert_eq!(zone.offset(i64::MAX), None);
+}
+
+#[test]
 fn midnight_gaps_and_folds_follow_the_first_real_instant()
     panics_only_if { ⊤ }
 {
@@ -264,6 +313,7 @@ fn midnight_gaps_and_folds_follow_the_first_real_instant()
 
     file[113..117].copy_from_slice(&7200i32.to_be_bytes());
     file[119..123].copy_from_slice(&3600i32.to_be_bytes());
+    file[139] = b'2';
     assert_eq!(day_start(&file, midnight, known), Some(midnight - 7200));
     // Here the clock passes midnight, falls back into the previous day,
     // and passes midnight a second time.
