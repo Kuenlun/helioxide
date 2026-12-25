@@ -77,7 +77,7 @@ def reviewed(contents, digest):
 
 
 reviewed(lib + earth + nutation + wide, "93b7c23459b30d30922980e9b6d59af9d3717d1be62ae6ece3e60083507cc7df")
-reviewed(events + grazing, "30dd810812ec0c0f6a7b74366e4341a5d7eae441ec8458f2ab4dadbaaa6fbc7f")
+reviewed(events + grazing, "60d0ea16a13f0c025b3305ef1f09146701d7851e6f208e708e0b5ff55d05d8ad")
 reviewed(calendar, "4603148b50885628e4e13f3197d84dc62a48197fc18269b1851ccdaff731e69c")
 reviewed(delta_t, "04f6e31d8ef4e1597a3337959c2e0c9776afe333d9dade87df111cd8e57566a4")
 reviewed(sky, "da1b769212ef0c00ccc639613fbff1555cf2330c1b99f26894e0cb8e140da917")
@@ -1102,10 +1102,19 @@ def interpolation_rates(sample, motion, minimum):
     return Bound(motion.first, slope.error), Bound(motion.second, curvature.error)
 
 
-def interpolated(sample, motion, offset, minimum):
-    """Propagate sample errors through the centered quadratic, then add its remainder."""
+def interpolated(sample, motion, offset, minimum, alpha_rate=None):
+    """Enclose the centered polynomial, its interpolation error and any polar correction."""
     slope, curvature = interpolation_rates(sample, motion, minimum)
     x = Bound(offset).rounded()
+    remainder = motion.third / 6
+    if alpha_rate is not None:
+        # Polar declination uses fixed spacing h = minimum. Charge the
+        # entire c x (x² - h²) even if it increases the quadratic error.
+        rate = alpha_rate * TO_RADIANS
+        cubic = (slope * (rate * rate)).divided(6)
+        slope = cubic * Bound(minimum**2) + slope
+        curvature = cubic * (x * Bound(2)) + curvature
+        remainder += cubic.size
     value = (curvature * (x * Bound(Q(1, 2))) + slope) * x + sample
 
     # The remainder contains |x (x^2-h^2)| for minimum <= h <= 1/2.
@@ -1113,15 +1122,18 @@ def interpolated(sample, motion, offset, minimum):
     inner = Q("0.049")
     assert inner**2 > Q(1, 16 * 27)
     factor = max(min(offset / 4, inner), offset * (offset**2 - minimum**2))
-    return Bound(value.size, value.error + factor * motion.third / 6)
+    return Bound(value.size, value.error + factor * remainder)
 
 
 def event_bounds():
     motion_ra, motion_dec, tilt, north = daily_motion()
     margin = meridian_bound(tilt)
     width = constant(events, "SEARCH_RADIUS")
-    assert 0 < margin < Q(1, 2)
-    assert motion_ra.first < 2 and motion_dec.first < 1
+    quarter = constant(events, "QUARTER_DAY")
+    seasonal = constant(events, "MAX_DAILY_DECLINATION_CHANGE_DEGREES")
+    assert 0 < margin < quarter == Q(1, 4)
+    assert motion_ra.first < 2 and motion_dec.first < seasonal <= 1
+    assert 60 < TURN / 4 - seasonal
 
     # Tangent to equation 28 over a displacement of at most two days.
     slope = literal(3 / sidereal_divisor) * jc + quadratic * Bound(2)
@@ -1130,11 +1142,13 @@ def event_bounds():
     sidereal = velocity * Bound(2) + mean
     alpha = ra + psi * cos_eps
 
-    def angular_error(radius):
+    def angular_error(radius, polar=False):
         # Account for rounding of the tested radius and subtraction from the center.
         offset = radius + 2 * rho(Q(2))
-        a = interpolated(alpha, motion_ra, offset, margin)
-        d = interpolated(dec, motion_dec, offset, margin)
+        spacing = quarter if polar else margin
+        rate = interpolation_rates(alpha, motion_ra, spacing)[0] if polar else None
+        a = interpolated(alpha, motion_ra, offset, spacing)
+        d = interpolated(dec, motion_dec, offset, spacing, rate)
         # A grazing bracket evaluates the sampled coordinates directly.
         assert alpha.peak <= a.peak and alpha.error <= a.error
         assert dec.peak <= d.peak and dec.error <= d.error
@@ -1143,9 +1157,16 @@ def event_bounds():
 
     ticks = integer(calendar, "SECONDS_PER_DAY") * integer(calendar, "NANOS_PER_SECOND")
     assert 2 * ticks < 2**53
+    # For endpoints in [-1, 2], each rounded midpoint leaves at most
+    # half the width plus rho(2). Sum the geometric tail of those errors.
+    steps = integer(events, "LOCAL_REFINEMENT_STEPS")
+    assert 0 < integer(events, "REFINEMENT_STEPS") < steps
+    assert (Q(3, 2**steps) + 2 * rho(Q(2))) * ticks < 1
     dt = (rho(2 * ticks) + Q(1, 2)) / ticks
     tick_error = (velocity.peak + motion_ra.first + motion_dec.first) * dt
     transit, noon_delta = angular_error(margin)
+    polar_transit, _ = angular_error(margin, polar=True)
+    assert polar_transit.peak <= transit.peak and polar_transit.error <= transit.error
     noon = (
         wrap(transit).error + rho(TURN) + tick_error + binary(decimal(events, "MAX_TRANSIT_RESIDUAL_DEGREES"))
     )
@@ -1157,9 +1178,11 @@ def event_bounds():
         return horizontal.error + vertical.error**2 / (2 * horizontal.error)
 
     hour, delta = angular_error(width + margin)
-    displacement = arc(hour, delta)
+    polar_hour, polar_delta = angular_error(width + margin, polar=True)
+    assert polar_hour.peak <= hour.peak
+    displacement = max(arc(hour, delta), arc(polar_hour, polar_delta))
     sp, cp = sin_cos(Bound(TURN / 4))
-    sd, cd = sin_cos(Bound(delta.peak))
+    sd, cd = sin_cos(Bound(max(delta.peak, polar_delta.peak)))
     _, ch = sin_cos(Bound(hour.peak))
     height = cp * cd * ch + sp * sd
     target = horizon_sine()
@@ -1198,7 +1221,7 @@ def event_bounds():
         elapsed += step.peak + rho(Q(2))
         assert elapsed < width and 1 + margin + elapsed < 2
         remaining = TURN * (step.error + rho(Q(2))) + (deviation + motion_ra.first) * (step.peak + rho(Q(2)))
-    lower_error = delta.error + motion_dec.first * remaining / slow + 4 * rho(TURN)
+    lower_error = max(delta.error, polar_delta.error) + motion_dec.first * remaining / slow + 4 * rho(TURN)
     guard = literal(decimal(events, "SPA_UNCERTAINTY_DEGREES"))
     assert lower_error < guard.size - guard.error
     # Projection onto the vertical changes by at most the arc in radians.

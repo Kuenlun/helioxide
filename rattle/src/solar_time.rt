@@ -24,8 +24,12 @@ const SIDEREAL_DAILY_ROTATION: f64 = 360.985647;
 const TRANSIT_STEPS: usize = 4;
 const NEWTON_STEPS: usize = 6;
 const REFINEMENT_STEPS: usize = 40;
+// Reusing local samples resolves a 1.5-day bracket below a nanosecond.
+const LOCAL_REFINEMENT_STEPS: usize = 50;
 const TOLERANCE_SECONDS: f64 = 0.000000125;
 const SEARCH_RADIUS: f64 = 0.75;
+const QUARTER_DAY: f64 = 0.25;
+const MAX_DAILY_DECLINATION_CHANGE_DEGREES: f64 = 0.5;
 // Includes up to one day of TT offset. See the meridian bound in certify.py.
 const NOON_MARGIN_DEGREES: f64 = 8.0;
 const MAX_TRANSIT_RESIDUAL_DEGREES: f64 = 1e-7;
@@ -230,6 +234,7 @@ struct Interpolation {
     center: f64,
     slope: f64,
     curvature: f64,
+    cubic: f64,
 }
 
 impl Interpolation {
@@ -240,17 +245,39 @@ impl Interpolation {
         Self {
             center, slope: before.add(after).mul(0.5_f64.mul(inverse)),
             curvature: after.sub(before).mul(inverse.mul(inverse)),
+            cubic: 0.0,
+        }
+    }
+
+    fn polar_declination(self, alpha_rate: f64) -> Self {
+        // Uniform great-circle motion at the equator gives δ''' = -δ' α'².
+        // Add c x (x² - h²) so all three samples stay fixed.
+        let rate = alpha_rate.to_radians();
+        let cubic = (-self.slope).mul(rate.mul(rate)).div(6.0);
+        Self {
+            center: self.center,
+            slope: (-QUARTER_DAY).mul(QUARTER_DAY).mul_add(cubic, self.slope),
+            curvature: self.curvature,
+            cubic,
         }
     }
 
     #[inline]
     fn value(self, x: f64) -> f64 {
-        self.curvature.mul_add(x.mul(0.5), self.slope).mul_add(x, self.center)
+        self.cubic.mul_add(x.mul(2.0), self.curvature)
+            .mul_add(x.mul(0.5), self.slope).mul_add(x, self.center)
     }
 
     #[inline]
     fn rate(self, x: f64) -> f64 {
-        self.curvature.mul_add(x, self.slope)
+        self.cubic.mul_add(x.mul(3.0), self.curvature).mul_add(x, self.slope)
+    }
+
+    fn drift(self, offset: f64, radius: f64) -> f64 {
+        let quadratic = self.cubic.abs().mul_add(
+            3.0_f64.mul_add(offset.abs(), radius), self.curvature.abs().mul(0.5),
+        );
+        quadratic.mul_add(radius.mul(radius), self.rate(offset).abs().mul(radius))
     }
 }
 
@@ -317,15 +344,17 @@ impl EventModel {
         let latitude = observer.latitude().to_radians().sin_cos();
         let cosine = horizon_cosine(latitude, d1.to_radians().sin_cos(), HORIZON_SINE);
         let arc = unit(cosine).acos().to_degrees().div(TURN);
-        // Sample near each crossing. Use the full half-day on polar days
-        // and keep separate nodes even for a very short solar arc.
-        let spacing = if arc > margin { arc } else { 0.5 };
+        // Near a pole the seasonal motion can exceed the daily amplitude.
+        // Sample near the turns in the altitude rate instead of using a fixed declination.
+        let seasonal = observer.latitude().abs() >= 90.0_f64.sub(MAX_DAILY_DECLINATION_CHANGE_DEGREES);
+        let spacing = if seasonal { QUARTER_DAY } else if arc > margin { arc } else { 0.5 };
         let (a0, d0) = sample(epoch, center.sub(spacing));
         let (a2, d2) = sample(epoch, center.add(spacing));
+        let mean_alpha = Interpolation::new(a0, a1, a2, spacing);
+        let delta = Interpolation::new(d0, d1, d2, spacing);
         Self {
-            sidereal, rotation: epoch.sidereal_rate(), center,
-            mean_alpha: Interpolation::new(a0, a1, a2, spacing),
-            delta: Interpolation::new(d0, d1, d2, spacing),
+            sidereal, rotation: epoch.sidereal_rate(), center, mean_alpha,
+            delta: if seasonal { delta.polar_declination(mean_alpha.slope) } else { delta },
             latitude, arc, longitude,
         }
     }
@@ -416,7 +445,7 @@ impl EventModel {
             return HorizonPoint { fraction, above: height > HORIZON, method: Method::Interpolated };
         }
 
-        // Adjacent days fit different quadratics. Resolve a close call from
+        // Adjacent days fit different polynomials. Resolve a close call from
         // the same mean solar midnight so both see the same horizon side.
         let phase = 0.5_f64.sub(self.longitude.div(TURN));
         let shift = parts.1.add(estimate).sub(phase).round();
@@ -442,9 +471,7 @@ impl EventModel {
     ) -> (Option<Event>, Option<Event>) {
         let transit = noon.fraction;
         let radius = SEARCH_RADIUS;
-        let drift = self.delta.curvature.abs().mul_add(
-            0.5_f64.mul(radius).mul(radius), self.delta.rate(transit.sub(self.center)).abs().mul(radius),
-        );
+        let drift = self.delta.drift(transit.sub(self.center), radius);
         let meridian = 90.0_f64.sub(latitude.sub(noon.declination).abs());
         let opposite = latitude.add(noon.declination).abs().sub(90.0);
         if meridian.add(drift) < HORIZON.sub(SPA_UNCERTAINTY_DEGREES)
@@ -475,8 +502,8 @@ impl EventModel {
         let upper = self.lower_transit(parts, delta_t, latitude, upper);
 
         // At high latitudes the changing declination can leave just one crossing.
-        let morning = transit.sub(0.25);
-        let evening = transit.add(0.25);
+        let morning = transit.sub(QUARTER_DAY);
+        let evening = transit.add(QUARTER_DAY);
         let early = self.altitude_and_rate(morning);
         let late = self.altitude_and_rate(evening);
         let day = grazing::Day { epoch, delta_t, latitude, longitude: self.longitude };
@@ -574,7 +601,7 @@ impl EventModel {
             Some(value) => Some(value.epoch),
             None => None,
         };
-        for _ in 0..REFINEMENT_STEPS {
+        for step in 0..LOCAL_REFINEMENT_STEPS {
             let middle = midpoint(lower, upper);
             let local = match curve {
                 Some(value) => value.below(middle),
@@ -583,6 +610,9 @@ impl EventModel {
             let below = match local {
                 Some(inside) => inside,
                 None => {
+                    if step >= REFINEMENT_STEPS {
+                        return self.coordinates(middle, direct);
+                    }
                     let residual = self.event_sine(self.coordinates(middle, direct)).sub(HORIZON_SINE);
                     // A shallow crossing can lie beyond the extremum's sample window.
                     // Recenter when the daily rotation cannot distinguish the slope
