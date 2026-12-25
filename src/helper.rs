@@ -27,11 +27,17 @@ pub const fn limit_degrees(degrees: f64) -> f64 {
     // general remainder for large arguments outside the SPA calendar.
     const EXACT_INTEGER_LIMIT: f64 = 1.0 / f64::EPSILON;
     let remainder = if degrees.abs() <= EXACT_INTEGER_LIMIT {
-        degrees - (degrees / FULL_REVOLUTION_DEGREES).trunc() * FULL_REVOLUTION_DEGREES
+        let turns = (degrees * FULL_REVOLUTION_DEGREES.recip()).floor();
+        degrees - turns * FULL_REVOLUTION_DEGREES
     } else {
         degrees % FULL_REVOLUTION_DEGREES
     };
-    positive_remainder(remainder, FULL_REVOLUTION_DEGREES)
+    // Subtracting the previous turn can round a tiny negative input to 360°.
+    if remainder >= FULL_REVOLUTION_DEGREES {
+        0.0
+    } else {
+        positive_remainder(remainder, FULL_REVOLUTION_DEGREES)
+    }
 }
 
 /// Wrap into `[0, period)` for a positive finite period, preserving non-finite inputs as NaN.

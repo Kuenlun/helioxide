@@ -38,7 +38,7 @@ struct Block {
 }
 
 struct Subseries {
-    ordered: bool,
+    constant: f64,
     blocks: &'static [Block],
     #[cfg(test)]
     rows: &'static [[f64; 3]],
@@ -74,7 +74,7 @@ macro_rules! packed {
     ($rows:ident) => {
         Subseries {
             blocks: &pack::<{ $rows.len().div_ceil(LANES) }>($rows),
-            ordered: false,
+            constant: 0.0_f64,
             #[cfg(test)]
             rows: $rows,
         }
@@ -85,32 +85,19 @@ macro_rules! packed {
 #[inline]
 fn periodic_subseries_sum(terms: &Subseries, jme: f64) -> f64 {
     let time = [jme; LANES];
-    let cosines = |block: &Block| mul_add(block.frequency, time, block.phase).map(cosine);
-    if terms.ordered {
-        // The large constant term in L1 makes the worked example sensitive
-        // to summation order. Accumulate that subseries in table order.
-        let mut sum = 0.0_f64;
-        for block in terms.blocks {
-            let products = block
-                .amplitude
-                .into_iter()
-                .zip(cosines(block))
-                .map(|(a, value)| a * value);
-            sum = products.fold(sum, |acc, term| acc + term);
-        }
-        return sum;
-    }
     let mut sums = [0.0_f64; LANES];
     for block in terms.blocks {
-        sums = mul_add(block.amplitude, cosines(block), sums);
+        let angles = mul_add(block.frequency, time, block.phase);
+        sums = mul_add(block.amplitude, angles.map(cosine), sums);
     }
-    sums.into_iter().sum()
+    // Round at the scale of the dominant L1 constant only once.
+    sums.into_iter().sum::<f64>() + terms.constant
 }
 
 /// `(S₀ + S₁·JME + … + Sₙ·JMEⁿ) / 10⁸` via Horner, equations 10 and 11.
 #[inline]
 #[must_use]
-fn evaluate_periodic_series(subseries: &[Subseries], jme: f64) -> f64 {
+fn evaluate_periodic_series<const N: usize>(subseries: &[Subseries; N], jme: f64) -> f64 {
     subseries.iter().rev().fold(0.0_f64, |acc, rows| {
         multiply_add(acc, jme, periodic_subseries_sum(rows, jme))
     }) / 1.0e8
@@ -191,8 +178,8 @@ mod tables {
         [25.0, 3.16, 4690.48],
     ];
 
+    const L1_BASE: f64 = 628331966747.0;
     const L1: &[[f64; 3]] = &[
-        [628331966747.0, 0.0, 0.0],
         [206059.0, 2.678235, 6283.07585],
         [4303.0, 2.6351, 12566.1517],
         [425.0, 1.59, 3.523],
@@ -272,7 +259,7 @@ mod tables {
     pub(super) const L_TERMS: [Subseries; 6] = [
         packed!(L0),
         Subseries {
-            ordered: true,
+            constant: L1_BASE,
             ..packed!(L1)
         },
         packed!(L2),
@@ -412,14 +399,30 @@ mod tests {
     }
 
     #[test]
+    fn l1_preserves_the_small_periodic_correction() {
+        // At the A5.1 instant the A4.2 sum at 70 decimal digits starts
+        // 628332010650.051540828431. Require the nearest binary64 value.
+        const NEAREST_L1: f64 = 628_332_010_650.051_5;
+        let actual = periodic_subseries_sum(&L_TERMS[1], reference_jme());
+        assert_eq!(actual.to_bits(), NEAREST_L1.to_bits());
+    }
+
+    #[test]
     fn l_subseries_match_table_a5_1() {
         let jme = reference_jme();
         for (k, (terms, expected)) in L_TERMS.iter().zip(A5_1_L_SUBSERIES).enumerate() {
-            assert_close(
-                periodic_subseries_sum(terms, jme),
-                expected,
-                &format!("L{k}"),
-            );
+            // A5.1 reports the accumulation in table order. Reproduce its
+            // rounding for L1 and test the more accurate result separately.
+            let actual = if k == 1 {
+                terms
+                    .rows
+                    .iter()
+                    .map(|&[a, b, c]| a * c.mul_add(jme, b).cos())
+                    .fold(terms.constant, |sum, term| sum + term)
+            } else {
+                periodic_subseries_sum(terms, jme)
+            };
+            assert_close(actual, expected, &format!("L{k}"));
         }
     }
 
@@ -476,10 +479,12 @@ mod tests {
                     .iter()
                     .map(|&[a, b, c]| a * c.mul_add(jme, b).cos())
                     .sum();
+                let expected = direct + terms.constant;
                 let actual = periodic_subseries_sum(terms, jme);
+                let rounding = expected.next_up() - expected;
                 assert!(
-                    (actual - direct).abs() <= scale * 2e-10_f64,
-                    "JME {jme}: {actual} vs {direct}"
+                    (actual - expected).abs() <= (scale * 2e-10_f64).max(rounding),
+                    "JME {jme}: {actual} vs {expected}"
                 );
             }
         }
