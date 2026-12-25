@@ -14,13 +14,13 @@ Both implement the [Solar Position Algorithm](https://midcdmz.nlr.gov/spa/) by R
 
 | Implementation | Time per full calculation | Speed vs. C |
 | --- | ---: | ---: |
-| Original SPA (C) | 17.444 µs | 1× |
-| Helioxide Rust 0.8.1 | 1.945 µs | **9.0×** |
-| [Helioxide Rattle 0.1.0-alpha.2](https://github.com/Kuenlun/helioxide/releases/tag/rattle-v0.1.0-alpha.2) | 1.840 µs | **9.5×** |
+| Original SPA (C) | 17.747 µs | 1× |
+| [Helioxide Rust](https://github.com/Kuenlun/helioxide/pull/121) | 1.968 µs | **9.0×** |
+| [Helioxide Rattle](https://github.com/Kuenlun/helioxide/pull/122) | 1.842 µs | **9.6×** |
 
 Each call computes position, surface incidence and all three daily events. The C program wraps event times to 24 hours. Helioxide also resolves the date of each crossing, even when it falls on an adjacent day.
 
-The [benchmark](https://github.com/Kuenlun/helioxide/pull/113) used 4,096 prebuilt UTC inputs on one Intel Core i7-12700H performance core running Linux. Times are medians over 24 interleaved rounds.
+The [benchmark](https://github.com/Kuenlun/helioxide/pull/113) used 4,096 prebuilt UTC inputs and 0.5667° of horizon refraction on one Intel Core i7-12700H performance core running Linux. Times are medians over 24 interleaved rounds. Each round used one sample per C compiler and nine per Helioxide build to keep run times similar. The table shows the faster C result from GCC and Clang.
 
 We checked daily events on **more than 2.9 million dates** in each implementation of Helioxide. On the 4,096 shared inputs, Rust and Rattle agreed on sunrise, solar noon and sunset to within **2 nanoseconds**. Actual sunrise and sunset also depend on local atmospheric conditions.
 
@@ -60,10 +60,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `SolarPosition::compute` and `SolarDay::compute` interpolate observed ΔT (TT minus UT1) and use the Espenak-Meeus polynomials outside the observation window. For these calculations the decimal year counts actual days in the SPA calendar, including Julian leap days and the 355 days of 1582. The standalone `delta_t` functions use Jiff’s Gregorian dates. Use `compute_with_delta_t` for an explicit value. `SpaDateTime::try_new` accepts a DUT1 correction (UT1 minus UTC) in seconds. It defaults to zero in `SpaDateTime::new`.
 
 `SolarDay` selects the transit for the input's local date. When the local date contains no transit it returns `SpaTimeError::EventOutOfRange`. It refines the horizon crossings from appendix A.2 on their actual dates, which can fall on adjacent days. For the example above, the wrapped time in table A5.1 is 00:20:19 UTC. The sunset after the selected transit occurs on October 18 at 00:18:52 UTC. Sunrise and sunset can each be absent near the poles. The calendar switches from Julian on October 4, 1582 to Gregorian on October 15, 1582.
-
-## Migrating from 0.7
-
-Replace Chrono dates with Jiff 1.1 `ZonedDateTime` values. `SpaDateTime` and `SolarDay` now carry their time zone at runtime. Pass a borrowed `jiff::tz::TimeZone` to `calendar_date_from_julian_day`. The solar calculations accept the same UTC years as before.
 
 ## Development
 
