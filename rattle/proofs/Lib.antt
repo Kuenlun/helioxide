@@ -102,7 +102,7 @@ position-impl-SolarPosition-compute_with_delta_t-returns-clause-corrections know
         (known.checked-11.ensures.accepts _).0 known.in_ok-checked-11.is,
         (known.checked-15.ensures.accepts _).0 known.in_ok-checked-15.is,
         (known.checked-16.ensures.accepts _).0 known.in_ok-checked-16.is),
-    grind_qf only (ok, known.topocentric_equatorial_coordinates-topo.ensures.value,
+    grind_qf only (ok, known.topocentric-topo.ensures.value,
         known.direction-4.ensures.value _ known.in_ok-direction-4.is,
         known.rotation.ensures.value _ known.in_ok-rotation.is,
         (known.checked-19.ensures.accepts _).0 known.in_ok-checked-19.is),

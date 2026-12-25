@@ -77,21 +77,22 @@ impl SolarPosition {
         let sun = ephemeris::Ephemeris::at(century);
         let [x0, x1, x2, x3, x4] = ephemeris::arguments(century);
         let mean_sidereal = epoch.mean_sidereal_time();
-        let sidereal = ephemeris::apparent_sidereal_time(mean_sidereal, sun.nutation_longitude, sun.true_obliquity);
+        let sidereal = ephemeris::apply_nutation(mean_sidereal, sun.nutation_longitude, sun.cos_obliquity);
         let hour = horizontal::observer_local_hour_angle(sidereal, observer.longitude(), sun.right_ascension);
         let parallax = horizontal::equatorial_horizontal_parallax(sun.radius);
         let latitude = observer.latitude();
-        let topo = horizontal::topocentric_equatorial_coordinates(
-            sun.right_ascension, sun.declination, hour, parallax, latitude, observer.elevation(),
+        let phi = latitude.to_radians().sin_cos();
+        let topo = horizontal::topocentric(
+            sun.right_ascension, sun.declination, hour, parallax, phi, observer.elevation(),
         );
         let topo_hour = horizontal::topocentric_local_hour_angle(hour, topo.parallax_in_right_ascension);
-        let projection = horizontal::Projection::horizontal(latitude, topo.declination, topo_hour);
+        let projection = horizontal::Projection::horizontal(phi, topo.declination, topo_hour);
         let elevation = projection.elevation();
         let refraction = horizontal::atmospheric_refraction(elevation, observer.pressure(), observer.temperature());
         let corrected = horizontal::topocentric_elevation_corrected(elevation, refraction);
         let azimuth = projection.azimuth();
-        let equation = ephemeris::equation_of_time(
-            ephemeris::sun_mean_longitude(millennium), sun.right_ascension, sun.nutation_longitude, sun.true_obliquity,
+        let equation = ephemeris::solar_minutes(
+            ephemeris::sun_mean_longitude(millennium), sun.right_ascension, sun.nutation_longitude, sun.cos_obliquity,
         );
         Ok(Self {
             julian_day: Finite::checked(epoch.day())?,
@@ -130,7 +131,7 @@ impl SolarPosition {
             topocentric_elevation_corrected: Finite::checked(corrected)?,
             topocentric_zenith: Finite::checked(horizontal::zenith_from_elevation(corrected))?,
             astronomers_azimuth: Finite::direction(azimuth)?,
-            astronomers_azimuth_signed: Finite::rotation(ephemeris::signed_angle(azimuth))?,
+            astronomers_azimuth_signed: Finite::rotation(ephemeris::signed_direction(azimuth))?,
             topocentric_azimuth: Finite::direction(horizontal::topocentric_azimuth_angle(azimuth))?,
             equation_of_time: Finite::checked(equation)?,
         })

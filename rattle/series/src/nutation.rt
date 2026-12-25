@@ -3,7 +3,7 @@
 
 //! Nutation from the five fundamental arguments in SPA equations 15 to 23.
 
-use super::{Column, all, cosine_degrees, lanes};
+use super::{Column, LANES, all, cosine_degrees, lanes};
 use core::ops::Div;
 use core::simd::StdFloat;
 use core::simd::num::SimdFloat;
@@ -28,44 +28,76 @@ pub fn arguments(t: f64) -> [f64; 5] {
 
 type Block = [Column; 9];
 
-// Each phase is a weighted sum of five cubic polynomials. Group equal
-// powers once, at compile time, so each evaluation takes three vector FMAs.
-const BLOCKS: usize = TERMS.len();
-type Polynomial = [Column; 8];
-const POLYNOMIALS: [Polynomial; BLOCKS] = polynomials();
+// Group the five cubic arguments at compile time. Pack the rows in SPA
+// table A4.3 that contribute to obliquity without the zero weights.
+const OBLIQUITY_BLOCKS: usize = {
+    let mut count = 0_usize;
+    for i in 0_usize..TERMS.len() {
+        let [_, _, _, _, _, _, _, c, d] = TERMS[i];
+        for j in 0_usize..LANES {
+            if contributes(c[j], d[j]) {
+                count += 1;
+            }
+        }
+    }
+    count.div_ceil(LANES)
+};
 
-const fn polynomials() -> [Polynomial; BLOCKS] {
-    let mut table = [[[0.0; 4]; 8]; BLOCKS];
-    for i in 0_usize..BLOCKS {
+const fn contributes(base: f64, rate: f64) -> bool {
+    base != 0.0 || rate != 0.0
+}
+
+type Polynomial = [Column; 6];
+type Longitude = [Polynomial; TERMS.len()];
+type Obliquity = [Polynomial; OBLIQUITY_BLOCKS];
+const SERIES: (Longitude, Obliquity) = {
+    let mut longitude = [[[0.0; LANES]; 6]; TERMS.len()];
+    let mut obliquity = [[[0.0; LANES]; 6]; OBLIQUITY_BLOCKS];
+    let mut target = 0_usize;
+    for i in 0_usize..TERMS.len() {
         let [y0, y1, y2, y3, y4, a, b, c, d] = TERMS[i];
-        let mut powers = [[0.0; 4]; 4];
-        for k in 0_usize..4 {
-            for j in 0_usize..4 {
+        longitude[i][4] = a;
+        longitude[i][5] = b;
+        for j in 0_usize..LANES {
+            let active = contributes(c[j], d[j]);
+            let block = target / LANES;
+            let lane = target % LANES;
+            for k in 0_usize..4 {
                 let v = X0[k].mul_add(y0[j], X1[k].mul_add(y1[j], 0.0));
                 let v = X2[k].mul_add(y2[j], v);
                 let v = X3[k].mul_add(y3[j], v);
-                powers[k][j] = X4[k].mul_add(y4[j], v);
+                let v = X4[k].mul_add(y4[j], v);
+                // Fold sin(x) = cos(x - 90°) into the constant term.
+                longitude[i][k][j] = if k == 0 { v.mul_add(1.0, -90.0) } else { v };
+                if active {
+                    obliquity[block][k][lane] = v;
+                }
+            }
+            if active {
+                obliquity[block][4][lane] = c[j];
+                obliquity[block][5][lane] = d[j];
+                target += 1;
             }
         }
-        let [p, q, r, s] = powers;
-        table[i] = [p, q, r, s, a, b, c, d];
     }
-    table
+    (longitude, obliquity)
+};
+
+#[inline]
+fn sum(blocks: &[Polynomial], t: f64) -> f64 {
+    let time = all(t);
+    let mut value = all(0.0);
+    for block in blocks {
+        let [p, q, r, s, base, rate] = *block;
+        let angle = lanes(s).mul_add(time, lanes(r)).mul_add(time, lanes(q)).mul_add(time, lanes(p));
+        value = lanes(rate).mul_add(time, lanes(base)).mul_add(cosine_degrees(angle), value);
+    }
+    value.reduce_sum().div(UNITS_PER_DEGREE)
 }
 
 /// Nutation in longitude and obliquity, in degrees.
 pub fn corrections(t: f64) -> (f64, f64) {
-    let time = all(t);
-    let mut longitude = all(0.0);
-    let mut obliquity = all(0.0);
-    for block in &POLYNOMIALS {
-        let [p, q, r, s, a, b, c, d] = *block;
-        let angle = lanes(s).mul_add(time, lanes(r)).mul_add(time, lanes(q)).mul_add(time, lanes(p));
-        let sine = cosine_degrees(angle - all(90.0));
-        longitude = lanes(b).mul_add(time, lanes(a)).mul_add(sine, longitude);
-        obliquity = lanes(d).mul_add(time, lanes(c)).mul_add(cosine_degrees(angle), obliquity);
-    }
-    (longitude.reduce_sum().div(UNITS_PER_DEGREE), obliquity.reduce_sum().div(UNITS_PER_DEGREE))
+    (sum(&SERIES.0, t), sum(&SERIES.1, t))
 }
 
 const TERMS: &[Block] = &[

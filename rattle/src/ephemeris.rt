@@ -45,8 +45,12 @@ pub fn limit_degrees(angle: f64) -> f64 {
 /// Principal hour angle in (-180, 180].
 #[inline]
 pub fn signed_angle(angle: f64) -> f64 {
-    let wrapped = limit_degrees(angle);
-    if wrapped > 180.0 { wrapped.sub(TURN) } else { wrapped }
+    signed_direction(limit_degrees(angle))
+}
+
+#[inline]
+pub(crate) fn signed_direction(direction: f64) -> f64 {
+    if direction > 180.0 { direction.sub(TURN) } else { direction }
 }
 
 #[inline]
@@ -185,9 +189,13 @@ pub fn apparent_sun_longitude(geocentric: f64, nutation: f64, aberration: f64) -
 
 /// Geocentric right ascension and declination from one ecliptic rotation.
 pub fn equatorial(apparent_longitude: f64, latitude: f64, obliquity: f64) -> (f64, f64) {
+    rotate_ecliptic(apparent_longitude, latitude, obliquity.to_radians().sin_cos())
+}
+
+fn rotate_ecliptic(apparent_longitude: f64, latitude: f64, tilt: (f64, f64)) -> (f64, f64) {
     let (sin_lon, cos_lon) = apparent_longitude.to_radians().sin_cos();
     let (sin_lat, cos_lat) = latitude.to_radians().sin_cos();
-    let (sin_eps, cos_eps) = obliquity.to_radians().sin_cos();
+    let (sin_eps, cos_eps) = tilt;
     let east = sin_lon.mul(cos_lat).mul_add(cos_eps, -sin_lat.mul(sin_eps));
     let north = cos_lat.mul(sin_eps).mul_add(sin_lon, sin_lat.mul(cos_eps));
     let ascension = east.atan2(cos_lon.mul(cos_lat)).to_degrees();
@@ -208,7 +216,12 @@ fn sidereal_rotation(days: f64, phase: f64) -> f64 {
 }
 
 pub fn apparent_sidereal_time(mean: f64, nutation: f64, obliquity: f64) -> f64 {
-    nutation.mul_add(obliquity.to_radians().cos(), mean)
+    apply_nutation(mean, nutation, obliquity.to_radians().cos())
+}
+
+#[inline]
+pub(crate) fn apply_nutation(mean: f64, nutation: f64, cos_obliquity: f64) -> f64 {
+    nutation.mul_add(cos_obliquity, mean)
 }
 
 pub fn sun_mean_longitude(t: f64) -> f64 {
@@ -220,7 +233,11 @@ pub fn sun_mean_longitude(t: f64) -> f64 {
 
 /// Difference between apparent and mean solar time in minutes.
 pub fn equation_of_time(mean: f64, ascension: f64, nutation: f64, obliquity: f64) -> f64 {
-    let correction = nutation.mul_add(obliquity.to_radians().cos(), -MEAN_LONGITUDE_CORRECTION);
+    solar_minutes(mean, ascension, nutation, obliquity.to_radians().cos())
+}
+
+pub(crate) fn solar_minutes(mean: f64, ascension: f64, nutation: f64, cos_obliquity: f64) -> f64 {
+    let correction = apply_nutation(-MEAN_LONGITUDE_CORRECTION, nutation, cos_obliquity);
     let minutes = mean.sub(ascension).add(correction).mul(MINUTES_PER_DEGREE);
     if minutes.abs() > EQUATION_LIMIT_MINUTES { minutes.sub(MINUTES_PER_TURN.copysign(minutes)) } else { minutes }
 }
@@ -235,6 +252,7 @@ pub(crate) struct Ephemeris {
     pub nutation_obliquity: f64,
     pub mean_obliquity: f64,
     pub true_obliquity: f64,
+    pub cos_obliquity: f64,
     pub aberration: f64,
     pub apparent_longitude: f64,
     pub right_ascension: f64,
@@ -259,10 +277,12 @@ impl Ephemeris {
         let aberration = aberration_correction(radius);
         let geocentric = geocentric_longitude(longitude);
         let apparent_longitude = apparent_sun_longitude(geocentric, nutation_longitude, aberration);
-        let (right_ascension, declination) = equatorial(apparent_longitude, geocentric_latitude(latitude), true_obliquity);
+        let tilt = true_obliquity.to_radians().sin_cos();
+        let (right_ascension, declination) = rotate_ecliptic(apparent_longitude, geocentric_latitude(latitude), tilt);
         Self {
             longitude, geocentric_longitude: geocentric, latitude, radius, nutation_longitude, nutation_obliquity,
-            mean_obliquity, true_obliquity, aberration, apparent_longitude, right_ascension, declination,
+            mean_obliquity, true_obliquity, cos_obliquity: tilt.1, aberration, apparent_longitude,
+            right_ascension, declination,
         }
     }
 }

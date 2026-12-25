@@ -54,14 +54,14 @@ def reviewed(contents, digest):
     assert sha256(code.encode()).hexdigest() == digest, "Review the model against the changed code"
 
 
-reviewed(lib + earth + nutation, "b2885c3e9e5dbdde1e281c23a7ae8b2314dac7e1092a0342c5b1c9461cc467c0")
-reviewed(events, "2e02056480511050b4519beca9458434a5c6dfdf39ae5617082a58c9f426bea1")
+reviewed(lib + earth + nutation, "738f614e9407b13ed0ab55f4c81c25c7c6d15c5fd8a877fc1a14db32136f9172")
+reviewed(events, "39796da37c062497a32c8c0981489d503f45aa5852df8451c204a7716cf6b8d5")
 reviewed(calendar, "4603148b50885628e4e13f3197d84dc62a48197fc18269b1851ccdaff731e69c")
 reviewed(delta_t, "04f6e31d8ef4e1597a3337959c2e0c9776afe333d9dade87df111cd8e57566a4")
-reviewed(sky, "b80909fc3dd3e2daf69854725c39cf0b3b01d9ccd7e8f89a4bb23048cdc57e8f")
-reviewed(position, "9eb6d8c7a002d9fb84f85760bd8310f05417d87a421f4245d9ccfe0b968cb909")
+reviewed(sky, "e45366159615c8b66a6f3d9bbdf4ab6f8ea11f27375880e2daf2a160bd392451")
+reviewed(position, "b878fa44ccd8ba5e7e4abc3df0e85d91b86c69813234815f060b0e2502667b63")
 reviewed(clock, "f5b1094de669e790a5044b1461453a66885eae5f795f47560bd0a7506cb3cac2")
-reviewed(site, "eac0d1df4ae0156d0f58b425f7e5238cc76e094d4145fbc6bbfee77cb7a97802")
+reviewed(site, "465346dc1334a9f3166e3d0ee7e4fdb7267fbb8c6e88f08e30076d482d4f1a5c")
 reviewed(types, "0cd9adca9c469aaf20f63285e00b66ee15852e8766ed0070d258cb180dc80e55")
 
 
@@ -274,7 +274,18 @@ def horner(t, values):
     return acc
 
 
+def check_trig_constant(value, argument, *, sine=False):
+    """Consecutive Taylor sums with a decreasing tail enclose the exact value."""
+    powers = range(int(sine), 34, 2)
+    assert argument**2 < (powers[-1] + 1) * (powers[-1] + 2)
+    terms = [(-1)**i * argument**p / factorial(p) for i, p in enumerate(powers)]
+    assert binary(sum(terms[:-1])) == binary(value) == binary(sum(terms))
+
+
 earth_rows = dict(tables(earth, 3))
+# The only L5 term is constant. Keep the SPA coefficient in the real model.
+earth_rows["L5"] = [(Q(1), Q("3.14"), Q(0))]
+check_trig_constant(decimal(earth, "L5"), earth_rows["L5"][0][1])
 scale = constant(earth, "SCALE")
 orders = {"L": 6, "B": 2, "R": 5}
 
@@ -408,13 +419,15 @@ def corrections(century):
             sum((x * y for x, y in zip(power, weights, strict=True)), Bound(0))
             for power in zip(*polynomials, strict=True)
         ]
-        angle = horner(century, combined)
-        shifted = angle + Bound(quarter)
+        shifted = horner(century, [combined[0] + Bound(quarter), *combined[1:]])
         assert shifted.peak <= DEG
         sine_term = Bound(1, deg_error + shifted.error * max(PI) / 180)
-        cosine_term = Bound(1, deg_error + angle.error * max(PI) / 180)
         longitude.append((b * century + a) * sine_term)
-        obliquity.append((d * century + c) * cosine_term)
+        if c.peak or d.peak:
+            angle = horner(century, combined)
+            assert angle.peak <= DEG
+            cosine_term = Bound(1, deg_error + angle.error * max(PI) / 180)
+            obliquity.append((d * century + c) * cosine_term)
 
     units = constant(nutation, "UNITS_PER_DEGREE")
     psi = reduce_lanes(longitude).divided(units)
@@ -561,11 +574,15 @@ def parallax_components(height_limit):
     phi = Bound(TURN / 4)
     sin_phi, cos_phi = sin_cos(phi)
     k = literal(decimal(site, "POLAR_RADIUS_FACTOR"))
-    assert 0 < k.size <= 1
     polar = k * sin_phi
-    norm = hypot(polar, cos_phi)
+    squared = polar * polar + cos_phi * cos_phi
+    # k^2 <= k^2 sin^2 phi + cos^2 phi <= 1. Divide the perturbation
+    # in the square by the sum of the ideal and perturbed roots.
+    low, high = Q("0.99"), Q("1.01")
+    assert 0 < k.size <= 1
+    assert low**2 < k.size**2 - squared.error and 1 + squared.error < high**2
+    norm = Bound(Q(1), squared.error / (k.size + low) + rho(high))
     height = Bound(height_limit).divided(EARTH_RADIUS)
-    # sqrt(k^2 sin^2 phi + cos^2 phi) >= k, including the poles.
     x = height * cos_phi + cos_phi.ratio(norm, k.size)
     y = height * sin_phi + k * polar.ratio(norm, k.size)
     xi = literal(decimal(site, "SOLAR_PARALLAX_ARCSECONDS")).ratio(distance, minimum_distance)
@@ -636,6 +653,12 @@ check("azimuth (circular deg)", north_azimuth.error, "6.1e-7")
 FLOOR = Q(integer(types, "TEMPERATURE_FLOOR"))
 TEMPERATURE_GAIN = (constant(types, "REFERENCE_TEMPERATURE_CELSIUS") - FLOOR) / spacing(-FLOOR)
 CUT = decimal(site, "SUN_ELEVATION_AT_HORIZON_DEGREES")
+
+
+def horizon_sine():
+    assert all(binary(p / 180) == radians for p in PI)
+    check_trig_constant(decimal(events, "HORIZON_SINE"), binary(binary(CUT) * radians), sine=True)
+    return sin_cos(literal(CUT))[0]
 
 
 def refraction(altitude, gain_max):
@@ -891,7 +914,7 @@ def event_bounds():
     sd, cd = sin_cos(Bound(delta.peak))
     _, ch = sin_cos(Bound(hour.peak))
     height = cp * cd * ch + sp * sd
-    target = sin_cos(literal(CUT))[0]
+    target = horizon_sine()
     residual = binary(decimal(events, "MAX_HORIZON_RESIDUAL_SINE")) + rho(height.peak + target.peak)
     radius = Q("0.999")
     assert (target.peak + residual + height.error) ** 2 + radius**2 < 1

@@ -5,7 +5,7 @@ use super::{
     Date, DateTime, Finite, Observer, SolarDay, SolarPosition, SpaDateTime, SpaTimeError, Surface, TimeZone,
     ZonedDateTime, ephemeris, horizontal, solar_time,
 };
-use core::ops::{Add, Sub};
+use core::ops::{Add, Div, Sub};
 
 fn utc(year: i32, month: i32, day: i32, hour: i32) -> DateTime {
     DateTime { date: Date { year, month, day }, hour, minute: 0, second: 0, nanosecond: 0 }
@@ -402,6 +402,24 @@ fn equatorial_events_wrap_and_correct_in_opposite_directions()
     for (hour, expected) in [(-90.0, 0.49722222222222223), (90.0, 0.5027777777777778)] {
         let fraction = solar_time::sunrise_or_sunset_time(0.5, 1.0, 0.0, 0.0, 0.0, hour);
         assert!(fraction.sub(expected).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn packed_series_match_the_direct_spa_sums()
+    panics_only_if { ⊤ }
+{
+    // Tables A4.2 and A4.3 evaluated term by term with 84 decimal digits.
+    // The tolerances include the final rounding of the reference values.
+    for (century, psi, epsilon, longitude) in [
+        (-40.0_f64, -0.004698268653843633, -0.00026314253861187755, -25131.49569234332),
+        (0.0, -0.0038675424104114434, -0.0016038637928204413, 1.7519226991191277),
+        (40.0, -0.0010984280937663305, -0.0025130150360705983, 25135.020673694067),
+    ] {
+        let (delta_psi, delta_epsilon) = ephemeris::nutation_in_longitude_and_obliquity(century);
+        assert!(delta_psi.sub(psi).abs() < 4.23e-13);
+        assert!(delta_epsilon.sub(epsilon).abs() < 1.58e-13);
+        assert!(series::longitude(century.div(10.0)).sub(longitude).abs() < 1.4e-11);
     }
 }
 
