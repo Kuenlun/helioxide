@@ -4,6 +4,7 @@
 
 //! Truncation and angle normalization.
 
+pub(crate) const ARCSECONDS_PER_DEGREE: f64 = 3600.0;
 pub(crate) const FULL_REVOLUTION_DEGREES: f64 = 360.0;
 
 /// `INT` of the NREL SPA paper: truncate towards zero.

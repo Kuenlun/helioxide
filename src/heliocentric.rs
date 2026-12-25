@@ -10,7 +10,10 @@
 
 use crate::helper::limit_degrees;
 use crate::periodic::{LANES, Lanes, cosine, mul_add, multiply_add};
+use crate::wide::Wide;
 use tables::{B_TERMS, L_TERMS, R_TERMS};
+
+const SCALE: f64 = 1.0e8;
 
 /// Earth heliocentric longitude `L` (degrees), wrapped into `[0°, 360°)`.
 #[must_use]
@@ -100,7 +103,45 @@ fn periodic_subseries_sum(terms: &Subseries, jme: f64) -> f64 {
 fn evaluate_periodic_series<const N: usize>(subseries: &[Subseries; N], jme: f64) -> f64 {
     subseries.iter().rev().fold(0.0_f64, |acc, rows| {
         multiply_add(acc, jme, periodic_subseries_sum(rows, jme))
-    }) / 1.0e8
+    }) / SCALE
+}
+
+// Use the original decimal coefficients for the local horizon curve.
+// The packed rows and extracted constants are shared with the fast path.
+fn precise_series(series: &[Subseries], time: Wide, leading: Wide) -> Wide {
+    series
+        .iter()
+        .rev()
+        .fold(leading, |value, row| {
+            let mut sum = Wide::of(row.constant);
+            for block in row.blocks {
+                for ((amplitude, phase), frequency) in block
+                    .amplitude
+                    .into_iter()
+                    .zip(block.phase)
+                    .zip(block.frequency)
+                {
+                    let origin = Wide::of((phase * SCALE).round());
+                    let angle = time
+                        .scale((frequency * SCALE).round())
+                        .plus(origin)
+                        .over(SCALE);
+                    sum = sum.plus(angle.cosine().scale(amplitude));
+                }
+            }
+            value.times(time).plus(sum)
+        })
+        .over(SCALE)
+}
+
+pub(crate) fn precise_orbit(time: Wide) -> (Wide, Wide, Wide) {
+    let [lower @ .., _] = &L_TERMS;
+    let leading = Wide::decimal(tables::L5_PHASE, SCALE).cosine();
+    (
+        precise_series(lower, time, leading),
+        precise_series(&B_TERMS, time, Wide::of(0.0)),
+        precise_series(&R_TERMS, time, Wide::of(0.0)),
+    )
 }
 
 // Table A4.2, verbatim. Clippy's literal-style lints would alter the digits.
@@ -255,11 +296,12 @@ mod tables {
     ];
 
     // L5 is cos(3.14) at every epoch. The published phase differs from π.
+    pub(super) const L5_PHASE: f64 = 3.14;
     const L5: Subseries = Subseries {
         constant: -0.999_998_731_727_539_5,
         blocks: &[],
         #[cfg(test)]
-        rows: &[[1.0_f64, 3.14_f64, 0.0_f64]],
+        rows: &[[1.0_f64, L5_PHASE, 0.0_f64]],
     };
 
     pub(super) const L_TERMS: [Subseries; 6] = [

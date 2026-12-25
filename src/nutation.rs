@@ -8,7 +8,10 @@
 //! −2000 to 6000). The periodic reduction assumes this range.
 
 use crate::periodic::{LANES, Lanes, cosine_degrees, mul_add, multiply_add};
+use crate::wide::Wide;
 use tables::{TABLE_A4_3, X_POLYNOMIALS};
+
+const UNITS_PER_DEGREE: f64 = 36_000_000.0;
 
 /// One Table A4.3 row: `(Y, [a, b, c, d])` with the coefficients in
 /// `0.0001`-arc-second units. `(a, b)` apply to `Δψ` (equation 20),
@@ -19,6 +22,43 @@ type NutationTerm = ([i8; 5], [f64; 4]);
 #[must_use]
 pub fn nutation_in_longitude_and_obliquity(jce: f64) -> (f64, f64) {
     (evaluate(&LONGITUDE, jce), evaluate(&OBLIQUITY, jce))
+}
+
+// Equations 15 to 19 specify the last coefficient as a reciprocal.
+pub(crate) fn precise_nutation(time: Wide) -> (Wide, Wide) {
+    const ANGLE_SCALE: f64 = 1.0e7;
+    const WEIGHT_SCALE: f64 = 10.0;
+    let angles = X_POLYNOMIALS.map(|[base, linear, quadratic, cubic]| {
+        let divisor = (1.0_f64 / cubic).round();
+        time.over(divisor)
+            .plus(Wide::decimal(quadratic, ANGLE_SCALE))
+            .times(time)
+            .plus(Wide::decimal(linear, ANGLE_SCALE))
+            .times(time)
+            .plus(Wide::decimal(base, ANGLE_SCALE))
+    });
+    let mut longitude = Wide::of(0.0);
+    let mut tilt = Wide::of(0.0);
+    for &(weights, [a, b, c, d]) in TABLE_A4_3 {
+        let argument = weights
+            .into_iter()
+            .zip(angles)
+            .fold(Wide::of(0.0), |total, (weight, angle)| {
+                total.plus(angle.scale(f64::from(weight)))
+            });
+        let (sine, cosine) = argument.radians().sin_cos();
+        let amplitude = |base, rate| {
+            Wide::decimal(rate, WEIGHT_SCALE)
+                .times(time)
+                .plus(Wide::of(base))
+        };
+        longitude = longitude.plus(amplitude(a, b).times(sine));
+        tilt = tilt.plus(amplitude(c, d).times(cosine));
+    }
+    (
+        longitude.over(UNITS_PER_DEGREE),
+        tilt.over(UNITS_PER_DEGREE),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -36,7 +76,7 @@ fn evaluate(terms: &[Block], jce: f64) -> f64 {
         let angles = mul_add(mul_add(mul_add(c3, time, c2), time, c1), time, c0);
         sums = mul_add(mul_add(b, time, a), angles.map(cosine_degrees), sums);
     }
-    sums.into_iter().sum::<f64>() / 36_000_000.0
+    sums.into_iter().sum::<f64>() / UNITS_PER_DEGREE
 }
 
 const LONGITUDE: [Block; block_count(true)] = terms(true);
