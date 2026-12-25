@@ -18,6 +18,8 @@ const MAX_OFFSET: i32 = 93_599;
 
 /// Seconds east of UTC at the supplied Unix second. Accepts ordinary TZif
 /// files with Unix transitions, rejecting leap-second timelines and unknown offsets.
+/// With transitions but no footer (including v1), the final transition
+/// is the first second whose local time is unspecified (RFC 9636 §3.2).
 pub fn offset(tzif: &[u8], unix_seconds: i64) -> Option<i32>
     ensures bounds {
         (seconds : ℤ) → result ≡ Some seconds →
@@ -25,8 +27,7 @@ pub fn offset(tzif: &[u8], unix_seconds: i64) -> Option<i32>
     }
     ensures truncated { length tzif.now ≤ types.HEADER_BYTES + types.TYPE_BYTES → result ≡ None }
 {
-    let period = parse(tzif)?.period(unix_seconds)?;
-    if period.defined { Some(period.seconds) } else { None }
+    parse(tzif)?.offset(unix_seconds)
 }
 
 /// Earliest Unix second on the local date containing `known`. Supply the
@@ -38,34 +39,7 @@ pub fn day_start(tzif: &[u8], midnight: i64, known: i64) -> Option<i64>
         (utc +ℤ types.MIN_OFFSET <ℤ midnight +ℤ types.DAY)
     }
 {
-    if midnight % DAY != 0 {
-        return None;
-    }
-    let zone = parse(tzif)?;
-    let mut period = zone.period(known)?;
-    if !period.defined || !on_date(known, period.seconds as i64, midnight) {
-        return None;
-    }
-    // No earlier second could reach this date, even with the largest offset.
-    let earliest = midnight.saturating_sub(MAX_OFFSET as i64);
-    let mut cursor = known;
-    let mut start = known;
-    while cursor >= earliest {
-        if period.start > cursor {
-            return None;
-        }
-        // A gap can skip midnight. A fold can even return to the preceding
-        // date, so search whole periods rather than bisecting the wall clock.
-        if let Some(first) = period.first(midnight, cursor) {
-            start = first;
-        }
-        if period.start <= earliest {
-            return Some(start);
-        }
-        cursor = period.start - 1;
-        period = zone.period(cursor)?;
-    }
-    None
+    parse(tzif)?.day_start(midnight, known)
 }
 
 fn on_date(utc: i64, shift: i64, midnight: i64) -> bool
@@ -110,12 +84,13 @@ impl Period {
     }
 }
 
-fn parse(tzif: &[u8]) -> Option<Table<'_>>
+/// Validate one table and borrow its data for repeated lookups.
+pub fn parse(tzif: &[u8]) -> Option<Table<'_>>
     ensures { length tzif.now ≤ types.HEADER_BYTES + types.TYPE_BYTES → result ≡ None }
 {
     let first = table(tzif, 4)?;
     if first.version == 0 {
-        return if first.rest.is_empty() { Some(first) } else { None };
+        return if first.rest.is_empty() { first.validate() } else { None };
     }
     if !matches!(first.version, b'2' | b'3' | b'4') {
         return None;
@@ -127,11 +102,11 @@ fn parse(tzif: &[u8]) -> Option<Table<'_>>
         return None;
     }
     zone.rest = zone.rest.strip_prefix(b"\n")?.strip_suffix(b"\n")?;
-    Some(zone)
+    zone.validate()
 }
 
 #[derive(Clone, Copy)]
-struct Table<'a> {
+pub struct Table<'a> {
     version: u8,
     times: &'a [u8],
     kinds: &'a [u8],
@@ -141,26 +116,89 @@ struct Table<'a> {
 }
 
 impl Table<'_> {
-    fn period(self, unix_seconds: i64) -> Option<Period> {
-        let (upper, start) = if self.version == 0 {
-            let (times, _) = self.times.as_chunks::<4>();
-            let upper = times.partition_point(|t| i32::from_be_bytes(*t) as i64 <= unix_seconds);
-            let start = if upper == 0 {
-                i64::MIN
-            } else {
-                i32::from_be_bytes(*times.get(upper - 1)?) as i64
-            };
-            (upper, start)
+    pub fn offset(self, unix_seconds: i64) -> Option<i32>
+        ensures {
+            (s : ℤ) → result ≡ Some s → (types.MIN_OFFSET ≤ℤ s) × (s ≤ℤ types.MAX_OFFSET)
+        }
+    {
+        let period = self.period(unix_seconds)?;
+        if period.defined { Some(period.seconds) } else { None }
+    }
+
+    pub fn day_start(self, midnight: i64, known: i64) -> Option<i64>
+        ensures {
+            (utc : ℤ) → result ≡ Some utc →
+            (utc ≤ℤ known) × (midnight ≤ℤ utc +ℤ types.MAX_OFFSET) ×
+            (utc +ℤ types.MIN_OFFSET <ℤ midnight +ℤ types.DAY)
+        }
+    {
+        if midnight % DAY != 0 {
+            return None;
+        }
+        let mut period = self.period(known)?;
+        if !period.defined || !on_date(known, period.seconds as i64, midnight) {
+            return None;
+        }
+        // No earlier second could reach this date, even with the largest offset.
+        let earliest = midnight.saturating_sub(MAX_OFFSET as i64);
+        let mut cursor = known;
+        let mut start = known;
+        while cursor >= earliest {
+            if period.start > cursor {
+                return None;
+            }
+            // A gap can skip midnight. A fold can even return to the preceding
+            // date, so search whole periods rather than bisecting the wall clock.
+            if let Some(first) = period.first(midnight, cursor) {
+                start = first;
+            }
+            if period.start <= earliest {
+                return Some(start);
+            }
+            cursor = period.start - 1;
+            period = self.period(cursor)?;
+        }
+        None
+    }
+
+    fn timestamp(self, index: usize) -> Option<i64> {
+        if self.version == 0 {
+            Some(i32::from_be_bytes(*self.times.as_chunks::<4>().0.get(index)?) as i64)
         } else {
-            let (times, _) = self.times.as_chunks::<8>();
-            let upper = times.partition_point(|t| i64::from_be_bytes(*t) <= unix_seconds);
-            let start = if upper == 0 {
-                i64::MIN
-            } else {
-                i64::from_be_bytes(*times.get(upper - 1)?)
-            };
-            (upper, start)
+            Some(i64::from_be_bytes(*self.times.as_chunks::<8>().0.get(index)?))
+        }
+    }
+
+    fn validate(self) -> Option<Self> {
+        // Binary search needs a strictly increasing timeline, even for
+        // transitions outside the caller's requested day.
+        let (records, _) = self.records.as_chunks::<TYPE_BYTES>();
+        let mut previous = None;
+        for (index, &kind) in self.kinds.iter().enumerate() {
+            if kind as usize >= records.len() {
+                return None;
+            }
+            let next = self.timestamp(index)?;
+            if let Some(last) = previous {
+                if next <= last {
+                    return None;
+                }
+            }
+            previous = Some(next);
+        }
+        for index in 0..records.len() {
+            self.record(index)?;
+        }
+        Some(self)
+    }
+
+    fn period(self, unix_seconds: i64) -> Option<Period> {
+        let upper = if self.version == 0 {
+            self.times.as_chunks::<4>().0.partition_point(|t| i32::from_be_bytes(*t) as i64 <= unix_seconds)
+        } else {
+            self.times.as_chunks::<8>().0.partition_point(|t| i64::from_be_bytes(*t) <= unix_seconds)
         };
+        let start = if upper == 0 { i64::MIN } else { self.timestamp(upper - 1)? };
         // The footer takes over at the last explicit transition. With no
         // footer, only a table with no transitions specifies a fixed offset.
         if upper == self.kinds.len() {
@@ -175,8 +213,17 @@ impl Table<'_> {
         }
         // Type zero applies before the first transition.
         let kind = if upper == 0 { 0 } else { *self.kinds.get(upper - 1)? };
+        let (seconds, defined) = self.record(kind as usize)?;
+        Some(Period { start, seconds, defined })
+    }
+
+    fn record(self, kind: usize) -> Option<(i32, bool)>
+        ensures {
+            (r : _) → result ≡ Some r → (types.MIN_OFFSET ≤ℤ r.0) × (r.0 ≤ℤ types.MAX_OFFSET)
+        }
+    {
         let (records, _) = self.records.as_chunks::<TYPE_BYTES>();
-        let &[a, b, c, d, dst, name] = records.get(kind as usize)?;
+        let &[a, b, c, d, dst, name] = records.get(kind)?;
         let designation = self.names.get(name as usize..)?;
         if dst > 1 || designation.is_empty() {
             return None;
@@ -188,7 +235,7 @@ impl Table<'_> {
         if seconds < MIN_OFFSET || seconds > MAX_OFFSET {
             return None;
         }
-        Some(Period { start, seconds, defined })
+        Some((seconds, defined))
     }
 }
 
@@ -219,7 +266,18 @@ fn table(bytes: &[u8], width: usize) -> Option<Table<'_>>
     if !names.ends_with(b"\0") {
         return None;
     }
-    let rest = bytes.get(standard..)?.get(ut..)?;
+    let (wall, bytes) = bytes.split_at_checked(standard)?;
+    let (universal, rest) = bytes.split_at_checked(ut)?;
+    for &value in wall {
+        if value > 1 {
+            return None;
+        }
+    }
+    for (index, &value) in universal.iter().enumerate() {
+        if value > 1 || (value == 1 && wall.get(index) != Some(&1)) {
+            return None;
+        }
+    }
     Some(Table { version, times, kinds, records, names, rest })
 }
 

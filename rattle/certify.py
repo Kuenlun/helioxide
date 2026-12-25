@@ -55,12 +55,12 @@ def reviewed(contents, digest):
 
 
 reviewed(lib + earth + nutation, "b2885c3e9e5dbdde1e281c23a7ae8b2314dac7e1092a0342c5b1c9461cc467c0")
-reviewed(events, "cdd05b1b453c007d818866e18ee0d777a8e7169e2cd68103ed7fe5c26f9188ad")
+reviewed(events, "2e02056480511050b4519beca9458434a5c6dfdf39ae5617082a58c9f426bea1")
 reviewed(calendar, "4603148b50885628e4e13f3197d84dc62a48197fc18269b1851ccdaff731e69c")
 reviewed(delta_t, "04f6e31d8ef4e1597a3337959c2e0c9776afe333d9dade87df111cd8e57566a4")
 reviewed(sky, "b80909fc3dd3e2daf69854725c39cf0b3b01d9ccd7e8f89a4bb23048cdc57e8f")
 reviewed(position, "9eb6d8c7a002d9fb84f85760bd8310f05417d87a421f4245d9ccfe0b968cb909")
-reviewed(clock, "08f960ba2b284666c027247a7abac4a3975cc5e2760215961b0ee6a54899d9c8")
+reviewed(clock, "f5b1094de669e790a5044b1461453a66885eae5f795f47560bd0a7506cb3cac2")
 reviewed(site, "eac0d1df4ae0156d0f58b425f7e5238cc76e094d4145fbc6bbfee77cb7a97802")
 reviewed(types, "0cd9adca9c469aaf20f63285e00b66ee15852e8766ed0070d258cb180dc80e55")
 

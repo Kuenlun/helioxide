@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/),
 ### Fixed
 
 - Report sunrise or sunset near the poles when seasonal motion carries the Sun across the horizon beyond a daily minimum.
+- Reject TZif files with unordered transitions, invalid type references or contradictory transition indicators.
 
 ## [0.1.0-alpha.1] - 2026-12-25
 

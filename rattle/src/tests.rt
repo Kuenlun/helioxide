@@ -188,6 +188,76 @@ fn time_zones_select_the_local_transit()
     assert_eq!(projected.unix_seconds, 0);
 }
 
+// Three consecutive transitions keep the entire daylight season and its final fold in range.
+fn daylight_zone(standard: i32, summer: i32, transitions: [i32; 3]) -> [u8; 79] {
+    let mut file = [0u8; 79];
+    file[..4].copy_from_slice(b"TZif");
+    file[35] = 3;
+    file[39] = 2;
+    file[43] = 8;
+    file[44..48].copy_from_slice(&transitions[0].to_be_bytes());
+    file[48..52].copy_from_slice(&transitions[1].to_be_bytes());
+    file[52..56].copy_from_slice(&transitions[2].to_be_bytes());
+    file[56..59].copy_from_slice(&[1, 0, 1]);
+    file[59..63].copy_from_slice(&standard.to_be_bytes());
+    file[65..69].copy_from_slice(&summer.to_be_bytes());
+    file[69] = 1;
+    file[70] = 4;
+    file[71..].copy_from_slice(b"STD\0DST\0");
+    file
+}
+
+fn madrid_2026() -> [u8; 79] {
+    daylight_zone(3600, 7200, [1_774_746_000, 1_792_890_000, 1_806_195_600])
+}
+
+#[test]
+fn short_days_can_skip_midnight_or_an_entire_transit()
+    panics_only_if { ⊤ }
+{
+    let madrid = madrid_2026();
+    let sao_paulo = daylight_zone(-10800, -7200, [1_508_036_400, 1_518_919_200, 1_541_300_400]);
+    for (tzif, first, longitude, missing, offset) in [
+        (&madrid, utc(2026, 3, 28, 23), -3.7, -155.0, 7200),
+        (&sao_paulo, utc(2017, 10, 15, 3), -46.625, 142.0, -7200),
+    ] {
+        let zone = TimeZone::Tzif(tzif);
+        let time = SpaDateTime::try_new(first, zone, 0.0).ok().unwrap();
+        let local = time.datetime().ok().unwrap();
+        assert_eq!(zone.start_of_day(local), first.unix_seconds());
+        let site = Observer::try_at_sea_level_isa(0.0, longitude).ok().unwrap();
+        let day = SolarDay::compute(time, site).ok().unwrap();
+        for event in [day.sunrise.unwrap(), day.transit, day.sunset.unwrap()] {
+            assert_eq!(event.offset, offset);
+            assert!(event.local.date.same(local.local.date));
+        }
+        let distant = Observer::try_at_sea_level_isa(0.0, missing).ok().unwrap();
+        assert!(matches!(SolarDay::compute_with_delta_t(time, 69.1, distant), Err(SpaTimeError::EventOutOfRange)));
+    }
+}
+
+#[test]
+fn the_repeated_hour_selects_one_solar_day()
+    panics_only_if { ⊤ }
+{
+    let madrid = madrid_2026();
+    let zone = TimeZone::Tzif(&madrid);
+    let site = Observer::try_at_sea_level_isa(40.4, -3.7).ok().unwrap();
+    let early = SpaDateTime::try_new(utc(2026, 10, 25, 0), zone, 0.0).ok().unwrap();
+    let late = early.with_datetime(utc(2026, 10, 25, 1)).ok().unwrap();
+    for (time, offset) in [(early, 7200), (late, 3600)] {
+        let local = time.datetime().ok().unwrap();
+        assert_eq!(local.offset, offset);
+        assert_eq!(local.local.hour, 2);
+        assert_eq!(zone.start_of_day(local), utc(2026, 10, 24, 22).unix_seconds());
+    }
+    let a = SolarDay::compute_with_delta_t(early, 69.1, site).ok().unwrap();
+    let b = SolarDay::compute_with_delta_t(late, 69.1, site).ok().unwrap();
+    assert_eq!(a.transit.offset, 3600);
+    assert_eq!(a.transit.unix_seconds, b.transit.unix_seconds);
+    assert_eq!(a.transit.local.nanosecond, b.transit.local.nanosecond);
+}
+
 #[test]
 fn transit_near_midnight_uses_the_correct_rotation()
     panics_only_if { ⊤ }

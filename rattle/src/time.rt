@@ -55,7 +55,23 @@ impl ZonedDateTime {
     }
 }
 
-impl TimeZone<'_> {
+fn fixed_offset(seconds: i32) -> Option<i32>
+    ensures {
+        (v : ℤ) → result ≡ Some v → (v ≡ seconds) ×
+        (pos 0 ≤ℤ v +ℤ types.time-MAX_OFFSET_SECONDS) × (v ≤ℤ types.time-MAX_OFFSET_SECONDS)
+    }
+{
+    if seconds < -MAX_OFFSET_SECONDS || seconds > MAX_OFFSET_SECONDS { None } else { Some(seconds) }
+}
+
+impl<'a> TimeZone<'a> {
+    pub(crate) fn resolve(self) -> Option<ResolvedZone<'a>> {
+        match self {
+            Self::Fixed(seconds) => Some(ResolvedZone::Fixed(fixed_offset(seconds)?)),
+            Self::Tzif(bytes) => Some(ResolvedZone::Tzif(zone::parse(bytes)?)),
+        }
+    }
+
     pub fn offset(self, unix_seconds: i64) -> Option<i32>
         ensures {
             (s : ℤ) → result ≡ Some s →
@@ -66,13 +82,7 @@ impl TimeZone<'_> {
         }
     {
         match self {
-            Self::Fixed(seconds) => {
-                if seconds < -MAX_OFFSET_SECONDS || seconds > MAX_OFFSET_SECONDS {
-                    None
-                } else {
-                    Some(seconds)
-                }
-            }
+            Self::Fixed(seconds) => fixed_offset(seconds),
             Self::Tzif(bytes) => zone::offset(bytes, unix_seconds),
         }
     }
@@ -84,7 +94,7 @@ impl TimeZone<'_> {
             (civil.seconds t.local ≡ unix_seconds +ℤ t.offset)
         }
     {
-        ZonedDateTime::at_offset(unix_seconds, nanosecond, self.offset(unix_seconds)?)
+        self.resolve()?.project(unix_seconds, nanosecond)
     }
 
     pub fn calendar_date_from_julian_day(self, day: f64) -> Option<ZonedDateTime> {
@@ -92,10 +102,37 @@ impl TimeZone<'_> {
     }
 
     pub fn start_of_day(self, known: ZonedDateTime) -> Option<i64> {
+        self.resolve()?.start_of_day(known)
+    }
+}
+
+// Keep the table out of SpaDateTime and share it across all projections of one solar day.
+#[derive(Drop)]
+pub(crate) enum ResolvedZone<'a> {
+    Fixed(i32),
+    Tzif(zone::Table<'a>),
+}
+
+impl ResolvedZone<'_> {
+    pub(crate) fn project(&self, unix_seconds: i64, nanosecond: u32) -> Option<ZonedDateTime>
+        ensures {
+            (t : _) → result ≡ Some t →
+            (t.unix_seconds ≡ unix_seconds) × (t.local.nanosecond ≡ nanosecond) ×
+            (civil.seconds t.local ≡ unix_seconds +ℤ t.offset)
+        }
+    {
+        let offset = match self {
+            Self::Fixed(seconds) => *seconds,
+            Self::Tzif(table) => table.offset(unix_seconds)?,
+        };
+        ZonedDateTime::at_offset(unix_seconds, nanosecond, offset)
+    }
+
+    pub(crate) fn start_of_day(&self, known: ZonedDateTime) -> Option<i64> {
         let midnight = known.midnight()?;
         match self {
-            Self::Fixed(_) => midnight.checked_sub(self.offset(known.unix_seconds)? as i64),
-            Self::Tzif(data) => zone::day_start(data, midnight, known.unix_seconds),
+            Self::Fixed(seconds) => midnight.checked_sub(*seconds as i64),
+            Self::Tzif(table) => table.day_start(midnight, known.unix_seconds),
         }
     }
 }

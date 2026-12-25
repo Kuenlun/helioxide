@@ -145,6 +145,91 @@ fn extended_clocks_can_cross_new_year()
 }
 
 #[test]
+fn transition_tables_must_be_strictly_increasing()
+    panics_only_if { ⊤ }
+{
+    for second in [MARCH, MARCH - 1] {
+        let mut data = madrid();
+        data[103..111].copy_from_slice(&second.to_be_bytes());
+        assert_eq!(offset(&data, MARCH - 1), None);
+        assert_eq!(day_start(&data, MARCH - 3600, MARCH), None);
+    }
+    let mut legacy = madrid();
+    legacy[4] = 0;
+    legacy[35] = 2;
+    legacy[44..48].copy_from_slice(&1i32.to_be_bytes());
+    legacy[48..61].fill(0);
+    assert_eq!(offset(&legacy[..61], 0), None);
+    legacy[44..48].copy_from_slice(&(-1i32).to_be_bytes());
+    // RFC 9636 §3.2 explicitly allows an empty NUL-terminated designation.
+    assert_eq!(offset(&legacy[..61], -1), Some(0));
+}
+
+#[test]
+fn universal_transitions_also_require_the_standard_indicator()
+    panics_only_if { ⊤ }
+{
+    let source = madrid();
+    let mut data = [0u8; 166];
+    data[..134].copy_from_slice(&source[..134]);
+    data[138..].copy_from_slice(&source[134..]);
+    data[74] = 2;
+    data[78] = 2;
+    data[134..138].copy_from_slice(&[0, 1, 0, 1]);
+    assert_eq!(offset(&data, MARCH), Some(7200));
+    data[134] = 1;
+    assert_eq!(offset(&data, MARCH - 1), Some(3600));
+    for flags in [[1, 0, 0, 1], [1, 2, 0, 0], [1, 1, 2, 0]] {
+        data[134..138].copy_from_slice(&flags);
+        assert_eq!(offset(&data, MARCH), None);
+    }
+}
+
+#[test]
+fn permanent_and_negative_daylight_saving_time()
+    panics_only_if { ⊤ }
+{
+    let permanent = b"EST5EDT,0/0,J365/25";
+    let ireland = b"IST-1GMT0,M10.5.0,M3.5.0/1";
+    let midnight = 1_767_225_600;
+    for at in [midnight, midnight + 17999, midnight + 18000, 1_780_272_000] {
+        assert_eq!(recurring(permanent, at, true), Some(-14400));
+    }
+    let spring = 1_774_746_000;
+    let autumn = 1_792_890_000;
+    assert_eq!(recurring(ireland, spring - 1, true), Some(0));
+    assert_eq!(recurring(ireland, spring, true), Some(3600));
+    assert_eq!(recurring(ireland, autumn - 1, true), Some(3600));
+    assert_eq!(recurring(ireland, autumn, true), Some(0));
+}
+
+#[test]
+fn extended_clocks_place_the_transition_on_the_adjacent_day()
+    panics_only_if { ⊤ }
+{
+    let mut data = [0u8; 150];
+    let mut header = [0u8; 51];
+    header[..5].copy_from_slice(b"TZif3");
+    header[39] = 1;
+    header[43] = 1;
+    data[..51].copy_from_slice(&header);
+    data[51..102].copy_from_slice(&header);
+    for (rule, midnight, shift) in [
+        (b"\nSTD0DST,M3.4.4/26,M10.5.0\n", 1_774_569_600_i64, 7200),
+        (b"\nSTD0DST,M3.5.0/-1,M10.5.0\n", 1_774_742_400, -3600),
+    ] {
+        let end = 102 + rule.len();
+        data[102..end].copy_from_slice(rule);
+        let zone = &data[..end];
+        let change = midnight.checked_add(shift).unwrap();
+        let noon = midnight.checked_add(43_200).unwrap();
+        assert_eq!(offset(zone, change.checked_sub(1).unwrap()), Some(0));
+        assert_eq!(offset(zone, change), Some(3600));
+        assert_eq!(day_start(zone, midnight, noon), Some(midnight.min(change)));
+    }
+}
+
+#[test]
 fn truncation_and_invalid_indices_are_rejected()
     panics_only_if { ⊤ }
 {

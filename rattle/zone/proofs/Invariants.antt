@@ -4,12 +4,12 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.zone.crate.given use day_start-given
+from Rattle.zone.crate.given use impl-Table-day_start-given
 from Rattle.zone.types use DAY, MIN_OFFSET, MAX_OFFSET
 from RattleIntegers.Integer use positive_part, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌, ◌<ℤ◌
 
-abbrev pub day_start {𝓁} : day_start-given {𝓁, _}
-day_start = record {
+abbrev pub impl-Table-day_start {𝓁} : impl-Table-day_start-given {𝓁, _}
+impl-Table-day_start = record {
   loop-cursor = λ now.
     (now.cursor ≤ℤ now.known) × (now.start ≤ℤ now.known)
     × (now.midnight ≤ℤ now.start +ℤ MAX_OFFSET)
