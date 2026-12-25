@@ -9,6 +9,9 @@ use calendar::SECONDS_PER_DAY;
 use core::ops::{Add, Div, Mul, Sub};
 use series::{PI, Wide, precise_nutation, precise_orbit};
 
+ghost { from Rattle.core.specs.Numbers.F64 use zero };
+ghost { from RattleIeee.Compare use lt };
+
 const STEP_SECONDS: f64 = 30.0;
 const RADIUS: f64 = 4.0;
 const ABERRATION_SCALE: f64 = 10000.0;
@@ -130,7 +133,10 @@ impl Curve {
                 upper = middle;
             }
         }
-        let x = midpoint(lower, upper);
+        self.point(midpoint(lower, upper))
+    }
+
+    fn point(&self, x: f64) -> HorizonPoint {
         HorizonPoint {
             fraction: x.mul_add(step_days(), self.center),
             above: self.value(x) > 0.0,
@@ -143,7 +149,6 @@ impl Curve {
     }
 
     // The inflection of the local cubic separates closely spaced extrema.
-    // If the slope keeps its sign, the two bisections meet at the split.
     pub(super) fn close_turns(&self, maximum_first: bool) -> Option<(HorizonPoint, HorizonPoint)> {
         let [_, _, quadratic, cubic, _, _, _, _] = self.coefficients;
         let divisor = cubic.mul(3.0);
@@ -154,9 +159,22 @@ impl Curve {
             return None;
         }
         let split = (-quadratic).div(divisor);
-        Some((
+        Some(self.turn_pair(split, self.slope(split), maximum_first))
+    }
+
+    fn turn_pair(&self, split: f64, slope: f64, maximum_first: bool) -> (HorizonPoint, HorizonPoint)
+        ensures increasing { maximum_first ≡ true → lt slope zero ≡ false → result.0 ≡ result.1 }
+        ensures decreasing { maximum_first ≡ false → lt zero slope ≡ false → result.0 ≡ result.1 }
+    {
+        let reversed = if maximum_first { slope < 0.0 } else { slope > 0.0 };
+        if !reversed {
+            // Separate bisections can leave a crossing between their last midpoints.
+            let point = self.point(split);
+            return (point, point);
+        }
+        (
             self.extremum(-RADIUS, split, maximum_first),
             self.extremum(split, RADIUS, !maximum_first),
-        ))
+        )
     }
 }

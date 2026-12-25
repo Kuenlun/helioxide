@@ -77,7 +77,7 @@ def reviewed(contents, digest):
 
 
 reviewed(lib + earth + nutation + wide, "93b7c23459b30d30922980e9b6d59af9d3717d1be62ae6ece3e60083507cc7df")
-reviewed(events + grazing, "60d0ea16a13f0c025b3305ef1f09146701d7851e6f208e708e0b5ff55d05d8ad")
+reviewed(events + grazing, "a185ffd4c37dcb612f05ddd821d371a9e027935a9f5131bb047a68026e5e7067")
 reviewed(calendar, "4603148b50885628e4e13f3197d84dc62a48197fc18269b1851ccdaff731e69c")
 reviewed(delta_t, "04f6e31d8ef4e1597a3337959c2e0c9776afe333d9dade87df111cd8e57566a4")
 reviewed(sky, "da1b769212ef0c00ccc639613fbff1555cf2330c1b99f26894e0cb8e140da917")
