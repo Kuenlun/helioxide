@@ -362,7 +362,7 @@ impl SolarPosition {
     /// # Errors
     /// Returns [`SpaTimeError`] for a UTC date outside the SPA calendar.
     pub fn compute(datetime: &SpaDateTime, observer: Observer) -> Result<Self, SpaTimeError> {
-        let delta_t = crate::delta_t::delta_t_seconds_for_datetime(datetime.datetime());
+        let delta_t = crate::delta_t::spa_delta_t(datetime.utc());
         Self::compute_with_delta_t(datetime, delta_t, observer)
     }
 
@@ -377,7 +377,7 @@ impl SolarPosition {
     ) -> Result<Self, SpaTimeError> {
         let utc = datetime.utc();
         validate_spa_time(utc, delta_t)?;
-        let jd = julian::julian_day_utc(utc, datetime.dut1());
+        let (jd, phase) = julian::julian_day_and_phase(utc, datetime.dut1());
         let jde = julian::julian_ephemeris_day(jd, delta_t);
         let jc = julian::julian_century(jd);
         let jce = julian::julian_ephemeris_century(jde);
@@ -385,7 +385,7 @@ impl SolarPosition {
 
         let sun = geocentric::Ephemeris::at(jce);
         let [x0, x1, x2, x3, x4] = nutation::fundamental_arguments(jce);
-        let nu0 = sidereal::mean_sidereal_time(jd);
+        let nu0 = sidereal::mean_sidereal_time_with_phase(jd, phase);
         let nu = sidereal::apparent_sidereal_time(nu0, sun.nutation_longitude, sun.true_obliquity);
         let alpha = sun.right_ascension;
         let delta = sun.declination;
@@ -404,18 +404,18 @@ impl SolarPosition {
         let h_prime =
             hour_angle::topocentric_local_hour_angle(h, topocentric.parallax_in_right_ascension);
 
-        let e0 = horizontal::topocentric_elevation_without_refraction(
+        let projection = horizontal::Projection::horizontal(
             observer.latitude(),
             topocentric.declination,
             h_prime,
         );
+        let e0 = projection.elevation();
         let delta_e =
             horizontal::atmospheric_refraction(e0, observer.pressure(), observer.temperature());
         let e_corrected = horizontal::topocentric_elevation_corrected(e0, delta_e);
         let zenith = horizontal::topocentric_zenith_angle(e0, delta_e);
 
-        let gamma =
-            horizontal::astronomers_azimuth(h_prime, observer.latitude(), topocentric.declination);
+        let gamma = projection.azimuth();
         let gamma_signed = horizontal::astronomers_azimuth_signed(gamma);
         let azimuth = horizontal::topocentric_azimuth_angle(gamma);
 
@@ -669,6 +669,25 @@ mod tests {
         TOPOCENTRIC_DECLINATION, TOPOCENTRIC_HOUR_ANGLE, TRUE_OBLIQUITY, ZENITH,
         assert_display_errors, reference_datetime, reference_observer,
     };
+
+    #[test]
+    fn sub_day_precision_selects_the_correct_side_of_the_refraction_cutoff() {
+        use crate::{SpaDateTime, test_fixtures::utc};
+
+        // Both instants round to JD 2461120.0. Direct evaluation at 55 decimal digits
+        // puts them ten microseconds to either side of the upper-limb crossing.
+        let observer = Observer::try_new(0.0, 92.690_012_599_991_23, 0.0, 1010.0, 10.0).unwrap();
+        for (dut1, zenith) in [
+            (-1e-5_f64, 90.215_121_978_945_16_f64),
+            (1e-5_f64, 90.833_370_041_675_12_f64),
+        ] {
+            let time = SpaDateTime::new(utc(2026, 3, 20, 12, 0, 0))
+                .try_with_dut1(dut1)
+                .unwrap();
+            let sun = SolarPosition::compute_with_delta_t(&time, 67.0, observer).unwrap();
+            assert!((sun.topocentric_zenith - zenith).abs() < 1e-9_f64);
+        }
+    }
 
     fn reference_surface() -> Surface {
         Surface::try_new(

@@ -16,6 +16,10 @@ use crate::time::SECONDS_PER_DAY;
 
 const LAST_JULIAN_DATE: (i16, i8, i8) = (1582, 10, 4);
 const FIRST_GREGORIAN_DATE: (i16, i8, i8) = (1582, 10, 15);
+pub(crate) const J2000: f64 = 2_451_545.0;
+pub(crate) const DAYS_PER_CENTURY: f64 = 36_525.0;
+const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
+pub(crate) const NANOS_PER_DAY: f64 = SECONDS_PER_DAY * NANOS_PER_SECOND;
 
 /// A full Gregorian year leaves several months between its start and the reform,
 /// so adjacent-day event and timezone shifts use Jiff's calendar directly.
@@ -40,17 +44,32 @@ pub fn julian_day(datetime: &SpaDateTime) -> f64 {
     julian_day_utc(datetime.utc(), datetime.dut1())
 }
 
-pub(crate) fn julian_day_utc(dt: DateTime, dut1: f64) -> f64 {
+fn julian_day_utc(dt: DateTime, dut1: f64) -> f64 {
+    julian_day_and_phase(dt, dut1).0
+}
+
+/// Elapsed whole days and year length on the mixed SPA calendar.
+pub(crate) fn year_days(date: Date) -> (f64, f64) {
+    let midnight = |day: Date| julian_day_utc(day.at(0, 0, 0, 0), 0.0);
+    let start = midnight(date.first_of_year());
+    (
+        midnight(date) - start,
+        midnight(date.last_of_year()) - start + 1.0_f64,
+    )
+}
+
+/// Julian day and its fractional turn from noon, before adding the day number.
+pub(crate) fn julian_day_and_phase(dt: DateTime, correction_seconds: f64) -> (f64, f64) {
     if is_gregorian_reform_gap(dt.date()) {
-        return f64::NAN;
+        return (f64::NAN, f64::NAN);
     }
 
-    let seconds_of_minute =
-        f64::from(dt.second()) + f64::from(dt.subsec_nanosecond()) / 1.0e9_f64 + dut1;
-    let day_decimal = f64::from(dt.day())
-        + (f64::from(dt.hour())
-            + (f64::from(dt.minute()) + seconds_of_minute / 60.0_f64) / 60.0_f64)
-            / 24.0_f64;
+    let seconds_of_minute = f64::from(dt.second())
+        + f64::from(dt.subsec_nanosecond()) / NANOS_PER_SECOND
+        + correction_seconds;
+    let clock = (f64::from(dt.hour())
+        + (f64::from(dt.minute()) + seconds_of_minute / 60.0_f64) / 60.0_f64)
+        / 24.0_f64;
 
     // January and February count as months 13 and 14 of the previous year.
     let (year, month) = if dt.month() < 3 {
@@ -62,15 +81,14 @@ pub(crate) fn julian_day_utc(dt: DateTime, dut1: f64) -> f64 {
         (f64::from(dt.year()), f64::from(dt.month()))
     };
 
-    let julian_day = (365.25 * (year + 4716.0)).floor()
+    let mut midnight = (365.25 * (year + 4716.0)).floor()
         + int(30.6001 * (month + 1.0))
-        + (day_decimal - 1_524.5_f64);
+        + (f64::from(dt.day()) - 1_524.5_f64);
     if (dt.year(), dt.month(), dt.day()) >= FIRST_GREGORIAN_DATE {
         let a = int(year / 100.0);
-        julian_day + (2.0 - a + int(a / 4.0))
-    } else {
-        julian_day
+        midnight += 2.0_f64 - a + int(a / 4.0);
     }
+    (midnight + clock, clock - 0.5)
 }
 
 /// Calendar date corresponding to `julian_day` (UT), projected onto `tz`.
@@ -82,14 +100,14 @@ pub(crate) fn julian_day_utc(dt: DateTime, dut1: f64) -> f64 {
 /// Equations A15 to A23.
 #[must_use]
 pub fn calendar_date_from_julian_day(julian_day: f64, tz: &TimeZone) -> Option<ZonedDateTime> {
-    let naive = calendar_datetime(julian_day, CalendarPrecision::Seconds)?;
+    if !julian_day.is_finite() {
+        return None;
+    }
+    let jd_plus_half = julian_day + 0.5_f64;
+    let day = jd_plus_half.floor();
+    let seconds = ((jd_plus_half - day) * SECONDS_PER_DAY).round();
+    let naive = calendar_datetime(day, seconds * NANOS_PER_SECOND)?;
     project_calendar_datetime(naive, tz)
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum CalendarPrecision {
-    Seconds,
-    Milliseconds,
 }
 
 #[expect(
@@ -98,23 +116,11 @@ pub(crate) enum CalendarPrecision {
     clippy::as_conversions,
     reason = "The SPA equations round or truncate floating-point calendar components before validation."
 )]
-pub(crate) fn calendar_datetime(julian_day: f64, precision: CalendarPrecision) -> Option<DateTime> {
-    if !julian_day.is_finite() {
-        return None;
-    }
-    let jd_plus_half = julian_day + 0.5_f64;
-    let unrounded_day = jd_plus_half.floor();
-    let milliseconds_per_tick = match precision {
-        CalendarPrecision::Seconds => 1000.0_f64,
-        CalendarPrecision::Milliseconds => 1.0_f64,
-    };
-    let ticks_per_day = SECONDS_PER_DAY * 1000.0_f64 / milliseconds_per_tick;
-    let rounded_ticks = ((jd_plus_half - unrounded_day) * ticks_per_day).round();
+pub(crate) fn calendar_datetime(day_number: f64, nanos_since_midnight: f64) -> Option<DateTime> {
     // Advance the astronomical day before decoding its calendar label.
     // Jiff's next Gregorian date can skip a Julian leap day or enter the reform gap.
-    let z = unrounded_day + (rounded_ticks / ticks_per_day).floor();
-    let milliseconds_into_day =
-        (rounded_ticks.rem_euclid(ticks_per_day) * milliseconds_per_tick) as i64;
+    let z = day_number + (nanos_since_midnight / NANOS_PER_DAY).floor();
+    let nanos_into_day = nanos_since_midnight.rem_euclid(NANOS_PER_DAY) as i64;
 
     let a = if z < GREGORIAN_REFORM_Z {
         z
@@ -141,7 +147,7 @@ pub(crate) fn calendar_datetime(julian_day: f64, precision: CalendarPrecision) -
     };
     let date = Date::new(year as i16, month as i8, day_decimal as i8).ok()?;
     date.to_datetime(Time::MIN)
-        .checked_add(SignedDuration::from_millis(milliseconds_into_day))
+        .checked_add(SignedDuration::from_nanos(nanos_into_day))
         .ok()
 }
 
@@ -174,7 +180,7 @@ pub const fn julian_ephemeris_day(julian_day: f64, delta_t: f64) -> f64 {
 /// `JC = (JD − 2_451_545) / 36_525`. Equation 6.
 #[must_use]
 pub const fn julian_century(julian_day: f64) -> f64 {
-    (julian_day - 2_451_545.0) / 36_525.0
+    (julian_day - J2000) / DAYS_PER_CENTURY
 }
 
 /// `JCE = (JDE − 2_451_545) / 36_525`. Equation 7.
