@@ -50,7 +50,7 @@ pub fn topocentric_equatorial_coordinates(
     // Normalizing (cos φ, k sin φ) gives (cos u, sin u) directly
     // because tan u = k tan φ in equation 34.
     let polar = EARTH_POLAR_RADIUS_FACTOR * sin_phi;
-    let norm = polar.mul_add(polar, cos_phi * cos_phi).sqrt();
+    let norm = polar.hypot(cos_phi);
     let (sin_u, cos_u) = (polar / norm, cos_phi / norm);
     let elevation_normalised = observer_elevation / EARTH_EQUATORIAL_RADIUS_METRES;
     let x = elevation_normalised.mul_add(cos_phi, cos_u);

@@ -83,7 +83,7 @@ impl Day {
             };
             let before = at(-x);
             let after = at(x);
-            (0.5_f64 * (after + before), 0.5_f64 * (after - before) / x)
+            (after.midpoint(before), 0.5_f64 * (after - before) / x)
         };
         let (even1, odd1) = pair(1.0_f64);
         let (even2, odd2) = pair(2.0_f64);
