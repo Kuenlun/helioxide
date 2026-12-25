@@ -16,18 +16,17 @@ use crate::helper::{FULL_REVOLUTION_DEGREES, wrap_positive_period};
 use crate::time::{SECONDS_PER_DAY, SpaTimeError, validate_spa_time};
 use jiff::{SignedDuration, Timestamp, ZonedDateTime, tz::TimeZone};
 
-use crate::SpaDateTime;
 use crate::geocentric::Ephemeris;
 use crate::julian::{JulianDate, NANOS_PER_DAY, julian_parts};
 use crate::sidereal::{sidereal_rate, sidereal_rotation};
 use crate::spa::Observer;
+use crate::{Horizon, SpaDateTime};
 
 /// Solar disk radius `0.26667°` plus horizon refraction `0.5667°`, negated.
 ///
 /// Appendix A.2 prints the rounded value `-0.8333°`; retain the full sum
 /// `-0.83337°` consistently for events and atmospheric refraction.
-pub const SUN_ELEVATION_AT_HORIZON_DEGREES: f64 =
-    crate::horizontal::HORIZON_CUTOFF_ELEVATION_DEGREES;
+pub const SUN_ELEVATION_AT_HORIZON_DEGREES: f64 = Horizon::STANDARD.elevation();
 
 /// Earth's sidereal rotation rate `360.985647°/day` of equation A7.
 const EARTH_SIDEREAL_DAILY_ROTATION_DEGREES: f64 = 360.985_647;
@@ -286,30 +285,63 @@ impl SolarDay {
     /// ΔT from [observations or polynomials](crate::delta_t).
     ///
     /// # Errors
-    /// Returns [`SpaTimeError`] for unsupported UTC years, invalid delta T,
+    /// Returns [`SpaTimeError`] for a UTC date outside the SPA calendar,
     /// unrepresentable event times or a local date with no solar transit.
     pub fn compute(datetime: &SpaDateTime, observer: Observer) -> Result<Self, SpaTimeError> {
-        let delta_t = crate::delta_t::spa_delta_t(datetime.utc());
-        Self::compute_with_delta_t(datetime, delta_t, observer)
+        Self::compute_with_horizon(datetime, observer, Horizon::STANDARD)
     }
 
     /// Compute the same sunrise, transit and sunset readout as [`Self::compute`]
     /// with an explicit `ΔT = TT − UT1` (seconds).
     ///
     /// # Errors
-    /// Returns [`SpaTimeError`] for unsupported UTC years, invalid delta T,
+    /// Returns [`SpaTimeError`] for an unsupported UTC date, invalid ΔT,
     /// unrepresentable event times or a local date with no solar transit.
     pub fn compute_with_delta_t(
         datetime: &SpaDateTime,
         delta_t_seconds: f64,
         observer: Observer,
     ) -> Result<Self, SpaTimeError> {
+        Self::compute_with_delta_t_and_horizon(
+            datetime,
+            delta_t_seconds,
+            observer,
+            Horizon::STANDARD,
+        )
+    }
+
+    /// Find solar noon and the crossings of the selected horizon
+    /// using [observed or estimated ΔT](crate::delta_t).
+    ///
+    /// # Errors
+    /// Returns [`SpaTimeError`] for a UTC date outside the SPA calendar,
+    /// unrepresentable event times or a local date with no solar transit.
+    pub fn compute_with_horizon(
+        datetime: &SpaDateTime,
+        observer: Observer,
+        horizon: Horizon,
+    ) -> Result<Self, SpaTimeError> {
+        let delta_t = crate::delta_t::spa_delta_t(datetime.utc());
+        Self::compute_with_delta_t_and_horizon(datetime, delta_t, observer, horizon)
+    }
+
+    /// Like [`Self::compute_with_horizon`] with explicit ΔT in seconds.
+    ///
+    /// # Errors
+    /// Returns [`SpaTimeError`] for an unsupported UTC date, invalid ΔT,
+    /// unrepresentable event times or a local date with no solar transit.
+    pub fn compute_with_delta_t_and_horizon(
+        datetime: &SpaDateTime,
+        delta_t_seconds: f64,
+        observer: Observer,
+        horizon: Horizon,
+    ) -> Result<Self, SpaTimeError> {
         validate_spa_time(datetime.utc(), delta_t_seconds)?;
         let tz = datetime.datetime().time_zone();
         let (utc_anchor, start) =
             local_civil_day_anchor(datetime.datetime()).ok_or(SpaTimeError::EventOutOfRange)?;
         let ut = start.add_seconds(datetime.dut1());
-        let model = EventModel::new(ut, delta_t_seconds, observer);
+        let model = EventModel::new(ut, delta_t_seconds, observer, horizon);
         let transit_event = model.transit();
         let (sunrise_event, sunset_event) =
             model.horizon_events(transit_event, observer.latitude(), ut, delta_t_seconds);
@@ -459,13 +491,13 @@ struct EventModel {
     mean_alpha: Interpolation,
     delta: Interpolation,
     latitude_sin_cos: (f64, f64),
-    horizon_sine: f64,
+    horizon: Horizon,
     arc: f64,
     longitude: f64,
 }
 
 impl EventModel {
-    fn new(ut: JulianDate, delta_t: f64, observer: Observer) -> Self {
+    fn new(ut: JulianDate, delta_t: f64, observer: Observer, horizon: Horizon) -> Self {
         let start = ut.add_seconds(delta_t);
         let sidereal = sidereal_rotation(ut.days_since_j2000(0.0), ut.phase);
         let longitude = observer.longitude();
@@ -480,17 +512,26 @@ impl EventModel {
         };
         let (alpha, delta) = event_coordinates(start, center);
         let latitude_sin_cos = observer.latitude().to_radians().sin_cos();
-        let horizon_sine = SUN_ELEVATION_AT_HORIZON_DEGREES.to_radians().sin();
-        let cosine =
-            horizon_angle_cosine(latitude_sin_cos, delta.to_radians().sin_cos(), horizon_sine);
-        let arc = cosine.clamp(-1.0, 1.0).acos() / std::f64::consts::TAU;
+        // Fix the interpolation nodes so changing the horizon preserves solar noon.
+        // Seed Newton at the requested horizon to avoid extra iterations.
+        let declination_sin_cos = delta.to_radians().sin_cos();
+        let crossing_arc = |target: Horizon| {
+            let cosine = horizon_angle_cosine(latitude_sin_cos, declination_sin_cos, target.sine);
+            cosine.clamp(-1.0, 1.0).acos() / std::f64::consts::TAU
+        };
+        let standard_arc = crossing_arc(Horizon::STANDARD);
+        let arc = if horizon == Horizon::STANDARD {
+            standard_arc
+        } else {
+            crossing_arc(horizon)
+        };
         // Near a pole the seasonal motion can exceed the daily amplitude.
         // Sample near the turns in the altitude rate instead of using a fixed declination.
         let seasonal = observer.latitude().abs() >= 90.0_f64 - MAX_DAILY_DECLINATION_CHANGE_DEGREES;
         let spacing = if seasonal {
             QUARTER_DAY
-        } else if arc > margin {
-            arc
+        } else if standard_arc > margin {
+            standard_arc
         } else {
             0.5_f64
         };
@@ -508,7 +549,7 @@ impl EventModel {
             mean_alpha,
             delta: declination,
             latitude_sin_cos,
-            horizon_sine,
+            horizon,
             arc,
             longitude,
         }
@@ -592,9 +633,9 @@ impl EventModel {
     fn point(&self, day: &grazing::Day, fraction: f64, maximum: bool) -> HorizonPoint {
         let mut height = self.altitude_sine_at(fraction);
         // Sine changes by at most the angular displacement in radians.
-        let method = if (height - self.horizon_sine).abs() <= SPA_UNCERTAINTY_DEGREES.to_radians() {
+        let method = if (height - self.horizon.sine).abs() <= SPA_UNCERTAINTY_DEGREES.to_radians() {
             height = self.direct_altitude_sine(day.ut.add_seconds(day.delta_t), fraction);
-            if (height - self.horizon_sine).abs() <= GRAZING_RESIDUAL_SINE {
+            if (height - self.horizon.sine).abs() <= GRAZING_RESIDUAL_SINE {
                 return day.curve(fraction).turning_point(maximum);
             }
             Method::Direct
@@ -603,7 +644,7 @@ impl EventModel {
         };
         HorizonPoint {
             fraction,
-            above: height > self.horizon_sine,
+            above: height > self.horizon.sine,
             method,
         }
     }
@@ -618,10 +659,10 @@ impl EventModel {
         let fraction = self.meridian(estimate, HALF_REVOLUTION_DEGREES);
         let delta = self.delta.value(fraction - self.center);
         let height = (latitude + delta).abs() - 90.0_f64;
-        if (height - SUN_ELEVATION_AT_HORIZON_DEGREES).abs() > SPA_UNCERTAINTY_DEGREES {
+        if (height - self.horizon.elevation()).abs() > SPA_UNCERTAINTY_DEGREES {
             return HorizonPoint {
                 fraction,
-                above: height > SUN_ELEVATION_AT_HORIZON_DEGREES,
+                above: height > self.horizon.elevation(),
                 method: Method::Interpolated,
             };
         }
@@ -646,7 +687,7 @@ impl EventModel {
         let (_, delta) = event_coordinates(start, offset);
         HorizonPoint {
             fraction: shift + (phase - ut.phase) + offset,
-            above: (latitude + delta).abs() - 90.0_f64 > SUN_ELEVATION_AT_HORIZON_DEGREES,
+            above: (latitude + delta).abs() - 90.0_f64 > self.horizon.elevation(),
             method: Method::Direct,
         }
     }
@@ -664,7 +705,7 @@ impl EventModel {
         let drift = self.delta.drift(offset, SEARCH_RADIUS);
         let meridian = 90.0_f64 - (latitude - noon.declination).abs();
         let opposite = (latitude + noon.declination).abs() - 90.0_f64;
-        let horizon = SUN_ELEVATION_AT_HORIZON_DEGREES;
+        let horizon = self.horizon.elevation();
         if meridian + drift < horizon - SPA_UNCERTAINTY_DEGREES
             || opposite - drift > horizon + SPA_UNCERTAINTY_DEGREES
         {
@@ -705,6 +746,7 @@ impl EventModel {
             delta_t,
             latitude,
             longitude: self.longitude,
+            horizon: self.horizon,
         };
         let (before, center, after) =
             if let Some((minimum, maximum)) = self.close_turns(&day, morning, early, false) {
@@ -755,7 +797,7 @@ impl EventModel {
         maximum_first: bool,
     ) -> Option<(HorizonPoint, HorizonPoint)> {
         let margin = SPA_UNCERTAINTY_DEGREES.to_radians();
-        if (height - self.horizon_sine).abs() > margin || rate.abs() > margin {
+        if (height - self.horizon.sine).abs() > margin || rate.abs() > margin {
             return None;
         }
         day.curve(quarter).close_turns(maximum_first)
@@ -788,7 +830,7 @@ impl EventModel {
             if step >= EVENT_REFINEMENT_STEPS {
                 return None;
             }
-            let residual = self.direct_altitude_sine(start, t) - self.horizon_sine;
+            let residual = self.direct_altitude_sine(start, t) - self.horizon.sine;
             // A shallow crossing can lie beyond the extremum's sample window.
             // Recenter when the daily rotation cannot distinguish the slope
             // from a stationary horizon within the angular uncertainty.
@@ -814,7 +856,7 @@ impl EventModel {
     ) -> RefinedEvent {
         for _ in 0..NEWTON_REFINEMENT_STEPS {
             let (height, rate) = self.altitude_sine_and_rate_at(estimate);
-            let residual = height - self.horizon_sine;
+            let residual = height - self.horizon.sine;
             if residual == 0.0_f64 {
                 return self.coordinates_at(estimate);
             }
@@ -822,7 +864,7 @@ impl EventModel {
             if (candidate - estimate).abs() <= EVENT_TIME_TOLERANCE_DAYS {
                 return self.coordinates_at(candidate.clamp(lower, upper));
             }
-            if (height < self.horizon_sine) == rising {
+            if (height < self.horizon.sine) == rising {
                 lower = estimate;
             } else {
                 upper = estimate;
@@ -836,7 +878,7 @@ impl EventModel {
             };
         }
         self.coordinates_at(Self::bisect(lower, upper, rising, |t, step| {
-            (step < EVENT_REFINEMENT_STEPS).then(|| self.altitude_sine_at(t) < self.horizon_sine)
+            (step < EVENT_REFINEMENT_STEPS).then(|| self.altitude_sine_at(t) < self.horizon.sine)
         }))
     }
 
@@ -874,9 +916,9 @@ impl EventModel {
             let fraction = f64::midpoint(lower, upper);
             let (height, rate) = self.altitude_sine_and_rate_at(fraction);
             let clearance = if maximum {
-                height - self.horizon_sine
+                height - self.horizon.sine
             } else {
-                self.horizon_sine - height
+                self.horizon.sine - height
             };
             if clearance > margin {
                 return HorizonPoint {
@@ -1614,7 +1656,7 @@ mod tests {
             mean_alpha: super::Interpolation::new(-drift, 0.0, drift, 1.0),
             delta: super::Interpolation::new(0.0, 0.0, 0.0, 1.0),
             latitude_sin_cos: (0.0_f64, 1.0_f64),
-            horizon_sine: 0.0,
+            horizon: crate::Horizon::from_refraction(-0.266_67).unwrap(),
             arc: 0.25,
             longitude: 0.0,
         };
@@ -1716,6 +1758,56 @@ mod tests {
             let expected = utc(2026, month, day, 0, 0, 0) + SignedDuration::from_micros(micros);
             assert!(event.duration_since(&expected).abs() < SignedDuration::from_micros(2));
         }
+    }
+
+    #[test]
+    fn crossings_follow_the_horizon_while_transit_stays_fixed() {
+        use crate::Horizon;
+
+        let time = reference_datetime();
+        let site = reference_observer();
+        let standard = SolarDay::compute(&time, site).unwrap();
+        let configured = |degrees| {
+            SolarDay::compute_with_horizon(&time, site, Horizon::from_refraction(degrees).unwrap())
+                .unwrap()
+        };
+        assert_eq!(configured(0.566_7_f64), standard);
+        let low = configured(-1.0_f64);
+        let high = configured(1.0_f64);
+        let rise = standard.sunrise.unwrap();
+        let set = standard.sunset.unwrap();
+        assert!(low.sunrise.unwrap() > rise && high.sunrise.unwrap() < rise);
+        assert!(low.sunset.unwrap() < set && high.sunset.unwrap() > set);
+        let noon = SolarDay::compute_with_delta_t(&time, 69.1, site).unwrap();
+        for degrees in [-1.0_f64, 0.0_f64, 0.75_f64, 1.0_f64] {
+            let horizon = Horizon::from_refraction(degrees).unwrap();
+            let day =
+                SolarDay::compute_with_delta_t_and_horizon(&time, 69.1, site, horizon).unwrap();
+            assert_eq!(day.transit, noon.transit);
+            assert_same_bits(day.sun_transit_altitude, noon.sun_transit_altitude);
+            for event in [day.sunrise.unwrap(), day.sunset.unwrap()] {
+                assert!(
+                    (position_altitude(event, site) - horizon.elevation()).abs()
+                        < SPA_UNCERTAINTY_DEGREES
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn grazing_crossings_retain_sub_microdegree_horizon_changes() {
+        let time = SpaDateTime::new(utc(2026, 12, 1, 12, 0, 0));
+        let site = Observer::try_at_sea_level_isa(68.952_926_906_844_16, -90.0).unwrap();
+        let compute = |degrees| {
+            let horizon = crate::Horizon::from_refraction(degrees).unwrap();
+            SolarDay::compute_with_delta_t_and_horizon(&time, 69.1, site, horizon).unwrap()
+        };
+        let standard = compute(0.566_7_f64);
+        let short = compute(0.566_699_995_f64);
+        assert!(short.sunrise.unwrap() > standard.sunrise.unwrap());
+        assert!(short.sunset.unwrap() < standard.sunset.unwrap());
+        let night = compute(0.566_699_98_f64);
+        assert!(night.sunrise.is_none() && night.sunset.is_none());
     }
 
     #[test]

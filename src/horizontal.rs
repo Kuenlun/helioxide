@@ -16,9 +16,54 @@ pub const REFERENCE_TEMPERATURE_KELVIN: f64 = 283.0;
 /// `273` of equation 42's `273 + T` (the paper drops the `0.15` of strict IAU).
 pub const KELVIN_OFFSET_FROM_CELSIUS: f64 = 273.0;
 
-/// Round the decimal sum -(0.26667° + 0.5667°) once. Adding the binary64
-/// components would exclude the first elevation that receives refraction.
-pub(crate) const HORIZON_CUTOFF_ELEVATION_DEGREES: f64 = -0.833_37;
+/// Solar centre elevation for the upper limb to reach the apparent horizon.
+///
+/// Prepare once and reuse for positions and civil-day events at the same site.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Horizon {
+    elevation: f64,
+    pub(crate) sine: f64,
+}
+
+impl Horizon {
+    /// Standard SPA horizon with 0.5667° of refraction.
+    pub const STANDARD: Self = Self {
+        // Round the decimal sum once. Adding the two binary64 components
+        // would exclude the first elevation that receives refraction.
+        elevation: -0.833_37,
+        sine: -0.014_544_537_537_952_037,
+    };
+
+    /// Set the refraction at sunrise and sunset in degrees.
+    ///
+    /// Returns `None` outside `[-1°, 1°]`, including non-finite inputs.
+    /// Zero retains the Sun's 0.26667° radius. Pressure controls the strength
+    /// of the instantaneous atmospheric correction in equation 42.
+    #[must_use]
+    pub fn from_refraction(degrees: f64) -> Option<Self> {
+        const SOLAR_RADIUS_DEGREES: f64 = 0.266_67;
+        const STANDARD_REFRACTION_DEGREES: f64 = 0.566_7;
+        const MAX_ABS_REFRACTION_DEGREES: f64 = 1.0;
+        if degrees.abs() <= MAX_ABS_REFRACTION_DEGREES {
+            if degrees.to_bits() == STANDARD_REFRACTION_DEGREES.to_bits() {
+                return Some(Self::STANDARD);
+            }
+            let elevation = -(SOLAR_RADIUS_DEGREES + degrees);
+            Some(Self {
+                elevation,
+                sine: elevation.to_radians().sin(),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Solar centre elevation in degrees used for crossings and equation 42.
+    #[must_use]
+    pub const fn elevation(self) -> f64 {
+        self.elevation
+    }
+}
 
 /// A unit direction in the frame of the local vertical or a surface normal.
 /// The transverse components retain small separations even when the dot
@@ -102,16 +147,35 @@ pub fn atmospheric_refraction(
     pressure_millibars: f64,
     temperature_celsius: f64,
 ) -> f64 {
-    if elevation_without_refraction < HORIZON_CUTOFF_ELEVATION_DEGREES {
-        return 0.0;
+    Horizon::STANDARD.atmospheric_refraction(
+        elevation_without_refraction,
+        pressure_millibars,
+        temperature_celsius,
+    )
+}
+
+impl Horizon {
+    /// Equation 42 in degrees, applied at and above this horizon.
+    #[inline]
+    #[must_use]
+    pub fn atmospheric_refraction(
+        self,
+        elevation_without_refraction: f64,
+        pressure_millibars: f64,
+        temperature_celsius: f64,
+    ) -> f64 {
+        if elevation_without_refraction < self.elevation {
+            return 0.0;
+        }
+
+        let pressure_ratio = pressure_millibars / STANDARD_PRESSURE_MILLIBARS;
+        let temperature_ratio =
+            REFERENCE_TEMPERATURE_KELVIN / (KELVIN_OFFSET_FROM_CELSIUS + temperature_celsius);
+        let aux =
+            elevation_without_refraction + 10.3_f64 / (elevation_without_refraction + 5.11_f64);
+
+        pressure_ratio * temperature_ratio * 1.02 / (60.0 * aux.to_radians().tan())
     }
-
-    let pressure_ratio = pressure_millibars / STANDARD_PRESSURE_MILLIBARS;
-    let temperature_ratio =
-        REFERENCE_TEMPERATURE_KELVIN / (KELVIN_OFFSET_FROM_CELSIUS + temperature_celsius);
-    let aux = elevation_without_refraction + 10.3_f64 / (elevation_without_refraction + 5.11_f64);
-
-    pressure_ratio * temperature_ratio * 1.02 / (60.0 * aux.to_radians().tan())
 }
 
 /// `e = e₀ + Δe` (degrees). Equation 43.
@@ -182,6 +246,36 @@ mod tests {
         REFERENCE_TEMPERATURE_CELSIUS, TOPOCENTRIC_DECLINATION, TOPOCENTRIC_HOUR_ANGLE, ZENITH,
         assert_same_bits,
     };
+
+    #[test]
+    fn refraction_domain_and_inclusive_cutoff() {
+        use super::Horizon;
+
+        let outside = 1.0_f64.next_up();
+        for degrees in [
+            -outside,
+            outside,
+            f64::NAN,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+        ] {
+            assert!(Horizon::from_refraction(degrees).is_none());
+        }
+        let standard = Horizon::from_refraction(0.566_7).unwrap();
+        assert_eq!(standard, Horizon::STANDARD);
+        assert_same_bits(standard.elevation(), -0.833_37);
+        assert_same_bits(standard.sine, standard.elevation().to_radians().sin());
+
+        for degrees in [-1.0_f64, 0.0_f64, 0.566_7_f64, 1.0_f64] {
+            let horizon = Horizon::from_refraction(degrees).unwrap();
+            let cutoff = horizon.elevation();
+            let correction = |angle| horizon.atmospheric_refraction(angle, 1010.0, 10.0);
+            assert_same_bits(correction(cutoff.next_down()), 0.0);
+            assert!(correction(cutoff) > 0.0_f64);
+            assert_same_bits(correction(5.0), atmospheric_refraction(5.0, 1010.0, 10.0));
+            assert_same_bits(horizon.atmospheric_refraction(cutoff, 0.0, 10.0), 0.0);
+        }
+    }
 
     #[test]
     fn topocentric_zenith_angle_matches_table_a5_1() {

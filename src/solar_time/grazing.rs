@@ -4,7 +4,8 @@
 
 //! Local altitude curves when an extremum is indistinguishable from the horizon.
 
-use super::{EventModel, HorizonPoint, Method, SECONDS_PER_DAY, SUN_ELEVATION_AT_HORIZON_DEGREES};
+use super::{EventModel, HorizonPoint, Method, SECONDS_PER_DAY};
+use crate::Horizon;
 use crate::apparent::ABERRATION_CONSTANT_ARCSECONDS;
 use crate::heliocentric::precise_orbit;
 use crate::helper::ARCSECONDS_PER_DEGREE;
@@ -23,14 +24,14 @@ pub(super) struct Day {
     pub(super) delta_t: f64,
     pub(super) latitude: f64,
     pub(super) longitude: f64,
+    pub(super) horizon: Horizon,
 }
 
 impl Day {
     // Project the ecliptic vector onto the vertical. Round only after
     // subtracting the horizon, where almost all leading bits can cancel.
-    fn clearance(&self, fraction: Wide) -> f64 {
+    fn clearance(&self, fraction: Wide, horizon: Wide) -> f64 {
         const ABERRATION_SCALE: f64 = 1.0e4;
-        const HORIZON_SCALE: f64 = 1.0e5;
         let days = self.ut.noon - J2000;
         let phase = Wide::of(self.ut.phase).plus(fraction);
         let tt = Wide::of(days)
@@ -62,10 +63,6 @@ impl Day {
         let z = equator.times(sin_tilt).plus(sin_lat.times(cos_tilt));
         let (sin_phi, cos_phi) = Wide::of(self.latitude).radians().sin_cos();
         let horizontal = x.times(cos_sky).plus(y.times(sin_sky));
-        let horizon = Wide::decimal(-SUN_ELEVATION_AT_HORIZON_DEGREES, HORIZON_SCALE)
-            .radians()
-            .sin_cos()
-            .0;
         cos_phi
             .times(horizontal)
             .plus(sin_phi.times(z))
@@ -74,12 +71,25 @@ impl Day {
     }
 
     pub(super) fn curve(&self, center: f64) -> Curve {
+        const HORIZON_SCALE: f64 = 1.0e5;
+        // The standard is an exact printed decimal. Custom cutoffs retain
+        // every bit of the elevation used by the ordinary solver.
+        let depression = -self.horizon.elevation();
+        let horizon = if self.horizon == Horizon::STANDARD {
+            Wide::decimal(depression, HORIZON_SCALE)
+        } else {
+            Wide::of(depression)
+        }
+        .radians()
+        .sin_cos()
+        .0;
+
         // For each pair at ±x, the mean and the divided difference are
         // cubics in x². Eight expensive samples serve every subsequent probe.
         let pair = |x: f64| {
             let at = |step: f64| {
                 let offset = Wide::of(step * STEP_SECONDS).over(SECONDS_PER_DAY);
-                self.clearance(Wide::of(center).plus(offset))
+                self.clearance(Wide::of(center).plus(offset), horizon)
             };
             let before = at(-x);
             let after = at(x);
