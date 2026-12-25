@@ -46,7 +46,8 @@ require_clean_release() {
 }
 
 check_release_tag() {
-    [[ $(git rev-parse "refs/tags/$tag^{commit}") == "$1" &&
+    [[ $(git cat-file -t "refs/tags/$tag") == tag &&
+        $(git rev-parse "refs/tags/$tag^{commit}") == "$1" &&
         $(git tag -l --format='%(contents:body)' "$tag") == "$(<dist/SHA256SUMS)" ]] ||
         release_error "The release tag does not match the revision and archive."
 }
@@ -68,7 +69,7 @@ package_release() (
             -exec cp --parents -t "$work/$name/licenses/" {} +
     )
     tar --sort=name --format=gnu --mtime=@0 --owner=0 --group=0 --numeric-owner \
-        --mode='u+rwX,go+rX,go-w' -C "$work" -cf - "$name" | gzip -n -9 > "$work/$archive"
+        --mode='u+rwX,go+rX,go-w,a-st' -C "$work" -cf - "$name" | gzip -n -9 > "$work/$archive"
     (
         cd "$work" || exit
         sha256sum "$archive" > SHA256SUMS

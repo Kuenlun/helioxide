@@ -16,7 +16,7 @@ The executable prints the current position, surface incidence and civil-day even
 
 ## Build and run
 
-Use x86-64-v3 Linux, a systemd user session with cgroup v2, Bash, GCC, Python 3.12 or later, curl, GNU tar, zstd, util-linux and the system time zone database. Allow space for Bazel and its dependencies. Run these commands from the repository root.
+Use x86-64-v3 Linux, a systemd user session with cgroup v2, Bash, GCC, Python 3.12 or later, curl, GNU tar, zstd, util-linux and the system time zone database. The driver checks the required CPU flags on every processor listed in `/proc/cpuinfo`. Allow space for Bazel and its dependencies. Run these commands from the repository root.
 
 ```sh
 ./rattle/helioxide check
@@ -67,4 +67,6 @@ Run `./rattle/helioxide sweep` to reevaluate the position at each returned event
 
 Add a dated `X.Y.Z-alpha.N`, `X.Y.Z-beta.N` or `X.Y.Z-rc.N` section to the [Rattle changelog](CHANGELOG.md). Check the extracted notes with `./rattle/helioxide notes`. The `./rattle/helioxide package` command runs the full checks, creates the archive and checksum in `rattle/dist/`, compares the unpacked executable against the verified image and runs it.
 
-From a clean checkout of the signed release revision, use `./rattle/helioxide publish` with Git signing configured and GitHub CLI authenticated. It repeats the package checks, signs the archive checksum in the `rattle-v<version>` tag, pushes that tag to `origin` and publishes a GitHub prerelease. The Rattle workflow rebuilds the package on pull requests and pushes to `58-rattle`, and compares the rebuilt checksum with the tag on release pushes. The Rust release channel keeps its own version and latest release.
+From a clean checkout of the signed release revision, use `./rattle/helioxide publish` with Git signing configured and GitHub CLI authenticated. It repeats the package checks, signs the archive checksum in the `rattle-v<version>` tag, pushes that tag to `origin` and publishes a GitHub prerelease. The local publisher verifies the commit and tag signatures with the trusted keys configured in Git.
+
+The Rattle workflow rebuilds the package on code changes in pull requests and pushes to `58-rattle`. On release pushes it checks that the annotated tag identifies the checked-out revision and carries the rebuilt archive checksum. Signature verification uses the publisher's or recipient's own trust configuration. The Rust release channel keeps its own version and latest release.
