@@ -147,7 +147,7 @@ impl Curve {
     }
 
     fn extremum(&self, lower: f64, upper: f64, maximum: bool) -> HorizonPoint {
-        let x = EventModel::bisect(lower, upper, !maximum, |t| self.slope(t) < 0.0_f64);
+        let x = EventModel::bisect(lower, upper, !maximum, |t, _| Some(self.slope(t) < 0.0_f64));
         HorizonPoint {
             fraction: x.mul_add(STEP_DAYS, self.center),
             above: self.value(x) > 0.0_f64,

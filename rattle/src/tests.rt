@@ -369,7 +369,7 @@ fn seasonal_crossings_belong_to_only_one_solar_rotation()
         (2024, 22, 21, -89.935, 0.0, false),
         (2026, 18, 19, 89.9351, 120.0, true),
         (2026, 19, 18, 89.93505, 120.0, true),
-        // Separate daily interpolants disagree on the side at this latitude.
+        // The event is particularly close to the lower transit at this latitude.
         (2026, 19, 18, 89.93507141423797, 120.0, true),
     ] {
         let time = SpaDateTime::new(utc(year, 3, day, 12)).ok().unwrap();
@@ -394,11 +394,30 @@ fn seconds_in_day(event: ZonedDateTime) -> f64
 }
 
 #[test]
+fn slow_polar_crossings_follow_the_ephemeris()
+    panics_only_if { ⊤ }
+{
+    // Reference roots in seconds past UTC midnight, evaluated at 224 bits.
+    for (year, day, latitude, longitude, rising, seconds) in [
+        (2026, 18, 89.93_f64, 90.0_f64, true, 34020.936_f64),
+        (2026, 18, 89.93, 90.0, false, 41657.128),
+        (2026, 18, 89.935, 90.0, true, 51820.812),
+        (2024, 22, -89.935, 0.0, false, 9469.840),
+    ] {
+        let time = SpaDateTime::new(utc(year, 3, day, 12)).ok().unwrap();
+        let site = Observer::try_at_sea_level_isa(latitude, longitude).ok().unwrap();
+        let events = SolarDay::compute_with_delta_t(time, 69.1, site).ok().unwrap();
+        let event = if rising { events.sunrise.unwrap() } else { events.sunset.unwrap() };
+        assert_eq!(event.local.date.day, day);
+        assert!(seconds_in_day(event).sub(seconds).abs() < 0.05);
+    }
+}
+
+#[test]
 fn crossings_next_to_the_lower_transit_use_the_direct_ephemeris()
     panics_only_if { ⊤ }
 {
-    // The roots are about 22 µs inside the rotation. The quadratic puts
-    // them outside it. Times are from a 224-bit evaluation of the series.
+    // The 224-bit reference places both roots about 22 µs inside the rotation.
     for (month, day, latitude, delta_t, rising, seconds) in [
         (3, 18, 89.80245082476324_f64, 86400.0_f64, true, 708.760228_f64),
         (9, 25, 89.939989392937, -86400.0, false, 85674.272936),
@@ -468,12 +487,18 @@ fn clustered_crossings_select_the_pair_around_the_peak()
 fn a_shallow_crossing_can_lie_outside_the_window_around_the_peak()
     panics_only_if { ⊤ }
 {
-    let time = SpaDateTime::new(utc(5678, 3, 17, 12)).ok().unwrap();
-    let site = Observer::try_at_sea_level_isa(89.93692310901177, -114.30150716204508).ok().unwrap();
-    let day = SolarDay::compute_with_delta_t(time, 69.1, site).ok().unwrap();
-    for (event, seconds) in [(day.sunrise.unwrap(), 5795.734692_f64), (day.sunset.unwrap(), 5977.209154_f64)] {
-        assert_eq!(event.local.date.day, 18);
-        assert!(seconds_in_day(event).sub(seconds).abs() < 0.000001);
+    // Seconds past UTC midnight from a 224-bit evaluation of the series.
+    for (year, day, event_day, latitude, longitude, rise, set) in [
+        (1602, 23, 22, -89.93731863120784_f64, 105.69874109868246_f64, 83055.783664438_f64, 83467.534720479_f64),
+        (5678, 17, 18, 89.93692310901177, -114.30150716204508, 5795.734691781, 5977.209154385),
+    ] {
+        let time = SpaDateTime::new(utc(year, 3, day, 12)).ok().unwrap();
+        let site = Observer::try_at_sea_level_isa(latitude, longitude).ok().unwrap();
+        let events = SolarDay::compute_with_delta_t(time, 69.1, site).ok().unwrap();
+        for (event, seconds) in [(events.sunrise.unwrap(), rise), (events.sunset.unwrap(), set)] {
+            assert_eq!(event.local.date.day, event_day);
+            assert!(seconds_in_day(event).sub(seconds).abs() < 2e-9);
+        }
     }
 }
 

@@ -3,7 +3,7 @@
 
 //! Local altitude curves when an extremum is indistinguishable from the horizon.
 
-use super::{HORIZON, HorizonPoint, Method, REFINEMENT_STEPS, midpoint};
+use super::{HORIZON, HorizonPoint, LOCAL_REFINEMENT_STEPS, Method, midpoint};
 use crate::ephemeris::{ABERRATION_ARCSECONDS, ARCSECONDS_PER_DEGREE, Epoch, precise_obliquity};
 use calendar::SECONDS_PER_DAY;
 use core::ops::{Add, Div, Mul, Sub};
@@ -122,7 +122,7 @@ impl Curve {
     }
 
     fn extremum(&self, mut lower: f64, mut upper: f64, maximum: bool) -> HorizonPoint {
-        for _ in 0..REFINEMENT_STEPS {
+        for _ in 0..LOCAL_REFINEMENT_STEPS {
             let middle = midpoint(lower, upper);
             if (self.slope(middle) < 0.0) != maximum {
                 lower = middle;
