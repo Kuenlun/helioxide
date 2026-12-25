@@ -7,9 +7,13 @@
 use crate::helper::{FULL_REVOLUTION_DEGREES, limit_degrees};
 use crate::julian::{DAYS_PER_CENTURY, J2000};
 
+use crate::wide::Wide;
+
+const SIDEREAL_ORIGIN: f64 = 280.460_618_37;
 const SIDEREAL_DRIFT: f64 = 0.985_647_366_29;
 const SIDEREAL_QUADRATIC: f64 = 0.000_387_933;
-const SIDEREAL_CUBIC: f64 = -1.0 / 38_710_000.0;
+const SIDEREAL_CUBIC_DIVISOR: f64 = 38_710_000.0;
+const SIDEREAL_CUBIC: f64 = -1.0 / SIDEREAL_CUBIC_DIVISOR;
 
 /// `ν₀` (degrees), wrapped into `[0°, 360°)`. Equation 28.
 #[must_use]
@@ -23,7 +27,7 @@ pub(crate) fn sidereal_rotation(days_since_j2000: f64, phase: f64) -> f64 {
     // `JC² · (C - D · JC)` fuses the two coupled JC corrections.
     let jc_polynomial = (jc * jc).mul_add(
         SIDEREAL_CUBIC.mul_add(jc, SIDEREAL_QUADRATIC),
-        280.460_618_37,
+        SIDEREAL_ORIGIN,
     );
     // Drop whole turns modulo 360. The fast rotation keeps the UT1 precision
     // that would be lost in a Julian day of several million days.
@@ -31,6 +35,20 @@ pub(crate) fn sidereal_rotation(days_since_j2000: f64, phase: f64) -> f64 {
     let nu0 = SIDEREAL_DRIFT.mul_add(days_since_j2000, rotation);
 
     limit_degrees(nu0)
+}
+
+// Keep equation 28 at the sample instant, including the curvature that
+// ordinary event searches approximate by the midnight derivative.
+pub(crate) fn precise_rotation(days: f64, phase: Wide) -> Wide {
+    const SCALE: f64 = 1.0e11;
+    let date = Wide::of(days).plus(phase);
+    let century = date.over(DAYS_PER_CENTURY);
+    let correction =
+        Wide::decimal(SIDEREAL_QUADRATIC, SCALE).plus(century.over(-SIDEREAL_CUBIC_DIVISOR));
+    Wide::decimal(SIDEREAL_ORIGIN, SCALE)
+        .plus(Wide::decimal(SIDEREAL_DRIFT, SCALE).times(date))
+        .plus(phase.scale(FULL_REVOLUTION_DEGREES))
+        .plus(century.times(century).times(correction))
 }
 
 /// Differentiate equation 28 at the day boundary. The rounded rate in

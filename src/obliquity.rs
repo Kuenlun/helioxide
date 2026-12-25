@@ -4,6 +4,9 @@
 
 //! Mean (`ε₀`) and true (`ε`) obliquity of the ecliptic. Section 3.5.
 
+use crate::helper::ARCSECONDS_PER_DEGREE;
+use crate::wide::Wide;
+
 /// Coefficients of `ε₀` (arc seconds) in `U = JME / 10`, constant first.
 /// Equation 24.
 const MEAN_OBLIQUITY_COEFFICIENTS: [f64; 11] = [
@@ -20,6 +23,18 @@ pub fn mean_obliquity_of_ecliptic_arcseconds(jme: f64) -> f64 {
         .fold(0.0_f64, |acc, &c| crate::periodic::multiply_add(acc, u, c))
 }
 
+pub(crate) fn precise_obliquity(time: Wide, nutation: Wide) -> Wide {
+    const MILLIARCSECONDS: f64 = 1_000.0;
+    let u = time.over(10.0);
+    let mean = MEAN_OBLIQUITY_COEFFICIENTS
+        .iter()
+        .rev()
+        .fold(Wide::of(0.0), |sum, &c| {
+            sum.times(u).plus(Wide::decimal(c, MILLIARCSECONDS))
+        });
+    mean.over(ARCSECONDS_PER_DEGREE).plus(nutation)
+}
+
 /// True obliquity of the ecliptic `ε = ε₀ / 3600 + Δε` (degrees). Equation 25.
 #[must_use]
 pub fn true_obliquity_of_ecliptic(jme: f64, delta_epsilon: f64) -> f64 {
@@ -27,7 +42,7 @@ pub fn true_obliquity_of_ecliptic(jme: f64, delta_epsilon: f64) -> f64 {
 }
 
 pub(crate) const fn corrected_obliquity(mean_arcseconds: f64, delta_epsilon: f64) -> f64 {
-    mean_arcseconds / 3600.0 + delta_epsilon
+    mean_arcseconds / ARCSECONDS_PER_DEGREE + delta_epsilon
 }
 
 #[cfg(test)]
