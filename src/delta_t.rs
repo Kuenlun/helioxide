@@ -17,12 +17,8 @@
 //! - <https://maia.usno.navy.mil/information/eo-values>
 //! - <https://eclipse.gsfc.nasa.gov/SEcat5/deltatpoly.html>
 
-use crate::time::SECONDS_PER_DAY;
-use jiff::{
-    ZonedDateTime,
-    civil::{DateTime, Time},
-    tz::Offset,
-};
+use crate::julian::day_fraction;
+use jiff::{ZonedDateTime, civil::DateTime, tz::Offset};
 
 const EM_NEG500_TO_500_COEFFS: [f64; 7] = [
     10_583.6,
@@ -214,10 +210,6 @@ pub fn decimal_year(datetime: &ZonedDateTime) -> f64 {
 fn gregorian_decimal_year(utc: DateTime) -> f64 {
     let elapsed = f64::from(utc.day_of_year()) - 1.0_f64 + day_fraction(utc);
     f64::from(utc.year()) + elapsed / f64::from(utc.days_in_year())
-}
-
-fn day_fraction(utc: DateTime) -> f64 {
-    utc.time().duration_since(Time::MIN).as_secs_f64() / SECONDS_PER_DAY
 }
 
 /// Morrison-Stephenson 2004: `ΔT = -20 + 32·((y - 1820)/100)²` (seconds).

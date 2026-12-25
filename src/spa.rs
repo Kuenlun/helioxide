@@ -377,15 +377,15 @@ impl SolarPosition {
     ) -> Result<Self, SpaTimeError> {
         let utc = datetime.utc();
         validate_spa_time(utc, delta_t)?;
-        let (jd, phase) = julian::julian_day_and_phase(utc, datetime.dut1());
-        let jde = julian::julian_ephemeris_day(jd, delta_t);
-        let jc = julian::julian_century(jd);
-        let jce = julian::julian_ephemeris_century(jde);
+        let ut = julian::julian_parts(utc, datetime.dut1());
+        let tt = ut.add_seconds(delta_t);
+        let jc = ut.century_at(0.0);
+        let jce = tt.century_at(0.0);
         let jme = julian::julian_ephemeris_millennium(jce);
 
         let sun = geocentric::Ephemeris::at(jce);
         let [x0, x1, x2, x3, x4] = nutation::fundamental_arguments(jce);
-        let nu0 = sidereal::mean_sidereal_time_with_phase(jd, phase);
+        let nu0 = sidereal::sidereal_rotation(ut.days_since_j2000(0.0), ut.phase);
         let nu = sidereal::apparent_sidereal_time(nu0, sun.nutation_longitude, sun.true_obliquity);
         let alpha = sun.right_ascension;
         let delta = sun.declination;
@@ -428,8 +428,8 @@ impl SolarPosition {
         );
 
         Ok(Self {
-            julian_day: jd,
-            julian_ephemeris_day: jde,
+            julian_day: ut.day(),
+            julian_ephemeris_day: tt.day(),
             julian_century: jc,
             julian_ephemeris_century: jce,
             julian_ephemeris_millennium: jme,
@@ -663,17 +663,16 @@ impl fmt::Display for SolarPosition {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::{Observer, ObserverError, SolarPosition, Surface, SurfaceError};
+    use crate::SpaDateTime;
     use crate::test_fixtures::{
         AZIMUTH, GEOCENTRIC_RIGHT_ASCENSION, LOCAL_HOUR_ANGLE, REFERENCE_DELTA_T_SECONDS,
         REFERENCE_SURFACE_AZIMUTH_ROTATION_DEGREES, REFERENCE_SURFACE_SLOPE_DEGREES,
         TOPOCENTRIC_DECLINATION, TOPOCENTRIC_HOUR_ANGLE, TRUE_OBLIQUITY, ZENITH,
-        assert_display_errors, reference_datetime, reference_observer,
+        assert_display_errors, reference_datetime, reference_observer, utc,
     };
 
     #[test]
     fn sub_day_precision_selects_the_correct_side_of_the_refraction_cutoff() {
-        use crate::{SpaDateTime, test_fixtures::utc};
-
         // Both instants round to JD 2461120.0. Direct evaluation at 55 decimal digits
         // puts them ten microseconds to either side of the upper-limb crossing.
         let observer = Observer::try_new(0.0, 92.690_012_599_991_23, 0.0, 1010.0, 10.0).unwrap();
@@ -686,6 +685,30 @@ mod tests {
                 .unwrap();
             let sun = SolarPosition::compute_with_delta_t(&time, 67.0, observer).unwrap();
             assert!((sun.topocentric_zenith - zenith).abs() < 1e-9_f64);
+        }
+    }
+
+    #[test]
+    fn ephemeris_keeps_refraction_on_the_correct_side_of_the_horizon() {
+        let time = SpaDateTime::new(utc(2000, 3, 19, 2, 50, 10));
+        // Direct evaluation at 224 bits puts these elevations on opposite
+        // sides of the cutoff. Rounding the day first puts both below it.
+        for (longitude, elevation, refraction) in [
+            (
+                -129.150_336_581_173_58_f64,
+                -0.833_369_999_948_247_9_f64,
+                0.618_247_986_52_f64,
+            ),
+            (
+                -129.150_336_580_773_57_f64,
+                -0.833_370_000_051_751_8_f64,
+                0.0_f64,
+            ),
+        ] {
+            let site = Observer::try_new(75.0, longitude, 0.0, 1010.0, 10.0).unwrap();
+            let sun = SolarPosition::compute_with_delta_t(&time, 67.0, site).unwrap();
+            assert!((sun.topocentric_elevation_unrefracted - elevation).abs() < 1e-12_f64);
+            assert!((sun.atmospheric_refraction - refraction).abs() < 1e-11_f64);
         }
     }
 
@@ -770,12 +793,16 @@ mod tests {
         let p =
             SolarPosition::compute_with_delta_t(&dt, REFERENCE_DELTA_T_SECONDS, observer).unwrap();
 
-        let jd = julian::julian_day(&dt);
-        let jde = julian::julian_ephemeris_day(jd, REFERENCE_DELTA_T_SECONDS);
-        let jc = julian::julian_century(jd);
-        let jce = julian::julian_ephemeris_century(jde);
+        // The Appendix A.5 instant is 1,385 days and 27,030 seconds after J2000.
+        let seconds = 27_030.0_f64;
+        let tt = seconds + REFERENCE_DELTA_T_SECONDS;
+        let ut_days = 1_385.0_f64 + seconds / crate::time::SECONDS_PER_DAY;
+        let tt_days = 1_385.0_f64 + tt / crate::time::SECONDS_PER_DAY;
+        let jc = ut_days / julian::DAYS_PER_CENTURY;
+        let jce = tt_days / julian::DAYS_PER_CENTURY;
         let jme = julian::julian_ephemeris_millennium(jce);
-        assert_eq!(p.julian_ephemeris_day, jde);
+        assert_eq!(p.julian_day, julian::julian_day(&dt));
+        assert_eq!(p.julian_ephemeris_day, julian::J2000 + tt_days);
         assert_eq!(p.julian_century, jc);
         assert_eq!(p.julian_ephemeris_century, jce);
         assert_eq!(p.julian_ephemeris_millennium, jme);

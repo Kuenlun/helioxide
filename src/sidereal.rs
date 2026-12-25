@@ -5,7 +5,7 @@
 //! Mean (`ν₀`) and apparent (`ν`) sidereal time at Greenwich. Section 3.8.
 
 use crate::helper::{FULL_REVOLUTION_DEGREES, limit_degrees};
-use crate::julian::{DAYS_PER_CENTURY, J2000, julian_century};
+use crate::julian::{DAYS_PER_CENTURY, J2000};
 
 const SIDEREAL_DRIFT: f64 = 0.985_647_366_29;
 const SIDEREAL_QUADRATIC: f64 = 0.000_387_933;
@@ -14,12 +14,11 @@ const SIDEREAL_CUBIC: f64 = -1.0 / 38_710_000.0;
 /// `ν₀` (degrees), wrapped into `[0°, 360°)`. Equation 28.
 #[must_use]
 pub fn mean_sidereal_time(julian_day: f64) -> f64 {
-    mean_sidereal_time_with_phase(julian_day, julian_day.fract())
+    sidereal_rotation(julian_day - J2000, julian_day.fract())
 }
 
-pub(crate) fn mean_sidereal_time_with_phase(julian_day: f64, phase: f64) -> f64 {
-    let days_since_j2000 = julian_day - J2000;
-    let jc = julian_century(julian_day);
+pub(crate) fn sidereal_rotation(days_since_j2000: f64, phase: f64) -> f64 {
+    let jc = days_since_j2000 / DAYS_PER_CENTURY;
 
     // `JC² · (C - D · JC)` fuses the two coupled JC corrections.
     let jc_polynomial = (jc * jc).mul_add(
@@ -36,8 +35,7 @@ pub(crate) fn mean_sidereal_time_with_phase(julian_day: f64, phase: f64) -> f64 
 
 /// Differentiate equation 28 at the day boundary. The rounded rate in
 /// equation A7 can move a transit into the next millisecond.
-pub(crate) fn sidereal_rate(julian_day: f64) -> f64 {
-    let jc = julian_century(julian_day);
+pub(crate) fn sidereal_rate(jc: f64) -> f64 {
     let slope = (3.0_f64 * SIDEREAL_CUBIC).mul_add(jc, 2.0_f64 * SIDEREAL_QUADRATIC);
     (jc / DAYS_PER_CENTURY).mul_add(slope, FULL_REVOLUTION_DEGREES + SIDEREAL_DRIFT)
 }
