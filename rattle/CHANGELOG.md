@@ -22,7 +22,8 @@ This experimental release runs on x86-64-v3 Linux. Install the system time zone 
 
 ### Fixed
 
-- Preserve short intervals of polar daylight, improve the timing of slow crossings and assign each sunrise or sunset to one solar rotation. ([#71](https://github.com/Kuenlun/helioxide/pull/71), [#84](https://github.com/Kuenlun/helioxide/pull/84), [#93](https://github.com/Kuenlun/helioxide/pull/93), [#96](https://github.com/Kuenlun/helioxide/pull/96), [#98](https://github.com/Kuenlun/helioxide/pull/98))
+- Preserve short intervals of polar daylight and improve sunrise and sunset times when the Sun crosses the horizon slowly. ([#93](https://github.com/Kuenlun/helioxide/pull/93), [#96](https://github.com/Kuenlun/helioxide/pull/96), [#98](https://github.com/Kuenlun/helioxide/pull/98), [#107](https://github.com/Kuenlun/helioxide/pull/107))
+- Assign each polar crossing to a single solar rotation, including days with only a sunrise or only a sunset. ([#71](https://github.com/Kuenlun/helioxide/pull/71), [#84](https://github.com/Kuenlun/helioxide/pull/84))
 - Reject TZif files with unordered transitions, invalid time types, contradictory indicators or a malformed future rule. The rule must agree with the last transition. ([#72](https://github.com/Kuenlun/helioxide/pull/72), [#86](https://github.com/Kuenlun/helioxide/pull/86))
 - **Breaking:** Preserve seconds in historical UTC offsets. Parsers of command-line output must accept `±HH:MM:SS` when the offset is not a whole number of minutes. ([#72](https://github.com/Kuenlun/helioxide/pull/72))
 - Check the full x86-64-v3 instruction set before building, update managed compiler links and support Bazelisk installations on another filesystem. ([#78](https://github.com/Kuenlun/helioxide/pull/78))
