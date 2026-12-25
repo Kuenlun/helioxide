@@ -17,8 +17,21 @@ case "$mode" in
         ;;
     *) echo "Usage: $0 [setup|check|build|run|install|bench|csv|sweep|notes|package|publish]" >&2; exit 2 ;;
 esac
-if [[ $(uname -sm) != 'Linux x86_64' ]] || ! grep -qw avx2 /proc/cpuinfo; then
-    echo "This Rattle target requires x86-64 Linux with AVX2." >&2
+# Linux advertises AVX when the kernel supports saving the extended state.
+# Check every processor because the scheduler can migrate a running program.
+if [[ $(uname -sm) != 'Linux x86_64' ]] || ! awk '
+    BEGIN {
+        count = split("cx16 lahf_lm popcnt pni ssse3 sse4_1 sse4_2 avx avx2 bmi1 bmi2 f16c fma movbe xsave", required)
+    }
+    $1 == "flags" {
+        cpu++
+        for (i = 3; i <= NF; i++) present[$i] = cpu
+        if (present["abm"] != cpu && present["lzcnt"] != cpu) exit 1
+        for (i = 1; i <= count; i++) if (present[required[i]] != cpu) exit 1
+    }
+    END { if (!cpu) exit 1 }
+' /proc/cpuinfo; then
+    echo "This Rattle target requires x86-64-v3 Linux." >&2
     exit 1
 fi
 
@@ -49,7 +62,7 @@ bazel() {
 
 verified() {
     cmp "bazel-bin/$1" "bazel-bin/$1.verdict"
-    if [[ -s bazel-bin/$1.verdict.axioms ]]; then
+    if [[ -e bazel-bin/$1.verdict.axioms || -L bazel-bin/$1.verdict.axioms ]]; then
         echo "Unexpected axioms in $1" >&2
         exit 1
     fi

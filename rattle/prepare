@@ -5,7 +5,7 @@
 # Install a content-pinned compiler, its matching library sources and Bazelisk.
 set -euo pipefail
 
-prefix=${HELIOXIDE_PREFIX:-"$HOME/.local"}
+prefix=$(realpath -m "${HELIOXIDE_PREFIX:-$HOME/.local}")
 revision=3237c1496bb7566637d2bacf51c67d8c984d4e56
 bazelisk_version=1.31.0
 root="$prefix/opt/rattle"
@@ -66,7 +66,7 @@ fi
 bazelisk="$dest/bazelisk"
 if [[ ! -e $bazelisk ]]; then
     if [[ -f $prefix/bin/bazelisk ]] && [[ $(sha256sum < "$prefix/bin/bazelisk") == "$bazelisk_hash  -" ]]; then
-        ln "$prefix/bin/bazelisk" "$bazelisk"
+        install -m 755 "$prefix/bin/bazelisk" "$bazelisk"
     else
         fetch "$temp/bazelisk" \
             "https://github.com/bazelbuild/bazelisk/releases/download/v$bazelisk_version/bazelisk-linux-amd64" \
@@ -75,7 +75,15 @@ if [[ ! -e $bazelisk ]]; then
     fi
 fi
 verify "$bazelisk_hash" "$bazelisk"
-if [[ ! -e $prefix/bin/rattle && ! -L $prefix/bin/rattle ]]; then
-    ln -s "$dest/rattle/build/rattle" "$prefix/bin/rattle"
+launcher="$prefix/bin/rattle"
+compiler="$dest/rattle/build/rattle"
+if [[ -L $launcher ]]; then
+    previous=$(realpath -m "$launcher")
+    if [[ $previous != "$compiler" && $previous == "$root/"* &&
+          ${previous#"$root"/} =~ ^[0-9a-f]{40}/rattle/build/rattle$ ]]; then
+        ln -sfn "$compiler" "$launcher"
+    fi
+elif [[ ! -e $launcher ]]; then
+    ln -s "$compiler" "$launcher"
 fi
 printf '%s\n' "$dest"
