@@ -465,6 +465,96 @@ fn clustered_crossings_select_the_pair_around_the_peak()
 }
 
 #[test]
+fn a_shallow_crossing_can_lie_outside_the_window_around_the_peak()
+    panics_only_if { ⊤ }
+{
+    let time = SpaDateTime::new(utc(5678, 3, 17, 12)).ok().unwrap();
+    let site = Observer::try_at_sea_level_isa(89.93692310901177, -114.30150716204508).ok().unwrap();
+    let day = SolarDay::compute_with_delta_t(time, 69.1, site).ok().unwrap();
+    for (event, seconds) in [(day.sunrise.unwrap(), 5795.734692_f64), (day.sunset.unwrap(), 5977.209154_f64)] {
+        assert_eq!(event.local.date.day, 18);
+        assert!(seconds_in_day(event).sub(seconds).abs() < 0.000001);
+    }
+}
+
+#[test]
+fn neighboring_latitudes_distinguish_a_submillisecond_day_from_polar_night()
+    panics_only_if { ⊤ }
+{
+    // At the maximum a 224-bit evaluation gives clearances of
+    // +1.1256e-14° and -2.9545e-15° at consecutive binary64 latitudes.
+    let time = SpaDateTime::new(utc(2026, 12, 21, 12)).ok().unwrap();
+    let site = Observer::try_at_sea_level_isa(67.39644807878037, 0.0).ok().unwrap();
+    let short = SolarDay::compute_with_delta_t(time, 69.1, site).ok().unwrap();
+    for (event, seconds) in [(short.sunrise.unwrap(), 43083.521011_f64), (short.sunset.unwrap(), 43083.521929_f64)] {
+        assert_eq!(event.local.date.day, 21);
+        assert!(seconds_in_day(event).sub(seconds).abs() < 0.000001);
+    }
+    let north = Observer::try_at_sea_level_isa(67.39644807878038, 0.0).ok().unwrap();
+    let dark = SolarDay::compute_with_delta_t(time, 69.1, north).ok().unwrap();
+    assert!(dark.sunrise.is_none() && dark.sunset.is_none());
+}
+
+#[test]
+fn three_crossings_in_one_second_select_the_daylight_interval()
+    panics_only_if { ⊤ }
+{
+    let time = SpaDateTime::new(utc(4312, 3, 23, 12)).ok().unwrap();
+    let site = Observer::try_at_sea_level_isa(-89.93682759452652, 93.17922593322854).ok().unwrap();
+    let day = SolarDay::compute_with_delta_t(time, 69.1, site).ok().unwrap();
+    // An earlier sunset at 23:50:54.518148 precedes this pair.
+    for (event, seconds) in [(day.sunrise.unwrap(), 85854.573221_f64), (day.sunset.unwrap(), 85854.688611_f64)] {
+        assert_eq!(event.local.date.day, 22);
+        assert!(seconds_in_day(event).sub(seconds).abs() < 0.000001);
+    }
+}
+
+#[test]
+fn almost_stationary_crossings_preserve_orbital_phase()
+    panics_only_if { ⊤ }
+{
+    // The 224-bit series gives three crossings. Only the two next
+    // to the maximum belong in the report. Times are UTC seconds.
+    for (year, latitude, longitude, rise, set) in [
+        (2026, 89.93704252392982_f64, 89.09018973860715_f64, 43897.094_f64, 43899.113_f64),
+        (4312, 89.9367486315789, -16.70052341411309, 69059.757, 69079.794),
+    ] {
+        let time = SpaDateTime::new(utc(year, 3, 18, 12)).ok().unwrap();
+        let site = Observer::try_at_sea_level_isa(latitude, longitude).ok().unwrap();
+        let events = SolarDay::compute_with_delta_t(time, 69.1, site).ok().unwrap();
+        for (event, seconds) in [(events.sunrise.unwrap(), rise), (events.sunset.unwrap(), set)] {
+            assert_eq!(event.local.date.day, 18);
+            assert!(seconds_in_day(event).sub(seconds).abs() < 0.1);
+        }
+    }
+    // A small longitude change moves both turns above the horizon.
+    // The remaining sunset is on the previous UTC date.
+    let time = SpaDateTime::new(utc(5936, 3, 23, 12)).ok().unwrap();
+    let site = Observer::try_at_sea_level_isa(-89.93699992331032, 148.5851521269006).ok().unwrap();
+    let events = SolarDay::compute_with_delta_t(time, 69.1, site).ok().unwrap();
+    assert!(events.sunrise.is_none());
+    assert_eq!(events.sunset.unwrap().local.date.day, 22);
+}
+
+#[test]
+fn close_turns_across_millennia_distinguish_a_single_sunset()
+    panics_only_if { ⊤ }
+{
+    // Both extrema stay above the horizon at the second longitude.
+    let time = SpaDateTime::new(utc(5936, 9, 22, 12)).ok().unwrap();
+    let latitude = 89.94062141484979_f64;
+    let site = Observer::try_at_sea_level_isa(latitude, 50.78085548514216).ok().unwrap();
+    let pair = SolarDay::compute_with_delta_t(time, 69.1, site).ok().unwrap();
+    for (event, seconds) in [(pair.sunrise.unwrap(), 9258.623_f64), (pair.sunset.unwrap(), 9260.224_f64)] {
+        assert_eq!(event.local.date.day, 22);
+        assert!(seconds_in_day(event).sub(seconds).abs() < 0.1);
+    }
+    let east = Observer::try_at_sea_level_isa(latitude, 50.7808554851538).ok().unwrap();
+    let single = SolarDay::compute_with_delta_t(time, 69.1, east).ok().unwrap();
+    assert!(single.sunrise.is_none() && single.sunset.is_some());
+}
+
+#[test]
 fn three_polar_crossings_prefer_the_pair_around_the_maximum()
     panics_only_if { ⊤ }
 {

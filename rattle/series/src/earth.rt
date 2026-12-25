@@ -3,8 +3,8 @@
 
 //! Earth coordinates from ephemeris millennia. Table A4.2 groups A, B and C by column.
 
-use super::{Column, all, cosine, lanes};
-use core::ops::{Add, Div};
+use super::{Column, LANES, Wide, all, cosine, lanes};
+use core::ops::{Add, Div, Mul};
 use core::simd::StdFloat;
 use core::simd::num::SimdFloat;
 
@@ -26,6 +26,7 @@ fn sum(blocks: &[Block], millennia: f64) -> f64 {
 // Sum the small periodic terms before adding the much larger mean motion.
 const L1_BASE: f64 = 628331966747.0;
 // Table A4.2 gives L5 = 1 × cos(3.14 + 0 × t), rounded here by certify.py.
+const L5_PHASE: f64 = 3.14;
 const L5: f64 = -0.9999987317275395;
 
 /// Heliocentric longitude in radians, before normalization.
@@ -43,6 +44,36 @@ pub fn latitude(t: f64) -> f64 {
 pub fn radius(t: f64) -> f64 {
     let r = sum(R4, t).mul_add(t, sum(R3, t)).mul_add(t, sum(R2, t));
     r.mul_add(t, sum(R1, t)).mul_add(t, sum(R0, t)).div(SCALE)
+}
+
+// Use the original decimal coefficients for the local horizon curve.
+// The packed rows and extracted constants are shared with the fast path.
+fn precise_sum(blocks: &[Block], time: Wide, mut sum: Wide) -> Wide {
+    for block in blocks {
+        let [a, b, c] = *block;
+        for i in 0..LANES {
+            let origin = Wide::of(b[i].mul(SCALE).round());
+            let angle = time.scale(c[i].mul(SCALE).round()).plus(origin).over(SCALE);
+            sum = sum.plus(angle.cosine().scale(a[i]));
+        }
+    }
+    sum
+}
+
+pub fn precise_orbit(t: Wide) -> (Wide, Wide, Wide) {
+    let zero = Wide::of(0.0);
+    let mut longitude = Wide::decimal(L5_PHASE, SCALE).cosine();
+    for series in [L4, L3, L2] {
+        longitude = longitude.times(t).plus(precise_sum(series, t, zero));
+    }
+    longitude = longitude.times(t).plus(precise_sum(L1, t, Wide::of(L1_BASE)));
+    longitude = longitude.times(t).plus(precise_sum(L0, t, zero));
+    let latitude = precise_sum(B1, t, zero).times(t).plus(precise_sum(B0, t, zero));
+    let mut radius = precise_sum(R4, t, zero);
+    for series in [R3, R2, R1, R0] {
+        radius = radius.times(t).plus(precise_sum(series, t, zero));
+    }
+    (longitude.over(SCALE), latitude.over(SCALE), radius.over(SCALE))
 }
 
 const L0: &[Block] = &[

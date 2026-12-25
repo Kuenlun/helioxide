@@ -3,7 +3,7 @@
 
 //! Nutation from the five fundamental arguments in SPA equations 15 to 23.
 
-use super::{Column, LANES, all, cosine_degrees, lanes};
+use super::{Column, LANES, Wide, all, cosine_degrees, lanes};
 use core::ops::Div;
 use core::simd::StdFloat;
 use core::simd::num::SimdFloat;
@@ -98,6 +98,43 @@ fn sum(blocks: &[Polynomial], t: f64) -> f64 {
 /// Nutation in longitude and obliquity, in degrees.
 pub fn corrections(t: f64) -> (f64, f64) {
     (sum(&SERIES.0, t), sum(&SERIES.1, t))
+}
+
+// Equations 15 to 19 specify the last coefficient as a reciprocal.
+const ANGLE_SCALE: f64 = 10000000.0;
+const WEIGHT_SCALE: f64 = 10.0;
+
+fn precise_argument(t: Wide, coefficients: Column) -> Wide {
+    let [base, linear, quadratic, cubic] = coefficients;
+    let divisor = 1.0_f64.div(cubic).round();
+    t.over(divisor).plus(Wide::decimal(quadratic, ANGLE_SCALE))
+        .times(t).plus(Wide::decimal(linear, ANGLE_SCALE))
+        .times(t).plus(Wide::decimal(base, ANGLE_SCALE))
+}
+
+fn amplitude(t: Wide, base: f64, rate: f64) -> Wide {
+    Wide::decimal(rate, WEIGHT_SCALE).times(t).plus(Wide::of(base))
+}
+
+pub fn precise_nutation(t: Wide) -> (Wide, Wide) {
+    let x0 = precise_argument(t, X0);
+    let x1 = precise_argument(t, X1);
+    let x2 = precise_argument(t, X2);
+    let x3 = precise_argument(t, X3);
+    let x4 = precise_argument(t, X4);
+    let mut longitude = Wide::of(0.0);
+    let mut tilt = Wide::of(0.0);
+    for block in TERMS {
+        let [y0, y1, y2, y3, y4, a, b, c, d] = *block;
+        for i in 0..LANES {
+            let argument = x0.scale(y0[i]).plus(x1.scale(y1[i])).plus(x2.scale(y2[i]))
+                .plus(x3.scale(y3[i])).plus(x4.scale(y4[i]));
+            let (sine, cosine) = argument.radians().sin_cos();
+            longitude = longitude.plus(amplitude(t, a[i], b[i]).times(sine));
+            tilt = tilt.plus(amplitude(t, c[i], d[i]).times(cosine));
+        }
+    }
+    (longitude.over(UNITS_PER_DEGREE), tilt.over(UNITS_PER_DEGREE))
 }
 
 const TERMS: &[Block] = &[

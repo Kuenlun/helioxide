@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from fractions import Fraction as Q
 from hashlib import sha256
 from itertools import pairwise, product
-from math import ceil, comb, factorial
+from math import ceil, comb, factorial, prod
 from operator import mul
 from pathlib import Path
 
@@ -58,6 +58,8 @@ for file in root.rglob("*.rt"):
 
 
 lib, earth, nutation = (source(f"series/src/{name}.rt") for name in ("lib", "earth", "nutation"))
+wide = source("series/src/wide.rt")
+grazing = source("src/solar_time/grazing.rt")
 sky = source("src/ephemeris.rt")
 site = source("src/horizontal.rt")
 types = source("src/types.rt")
@@ -74,11 +76,11 @@ def reviewed(contents, digest):
     assert sha256(code.encode()).hexdigest() == digest, "Review the model against the changed code"
 
 
-reviewed(lib + earth + nutation, "738f614e9407b13ed0ab55f4c81c25c7c6d15c5fd8a877fc1a14db32136f9172")
-reviewed(events, "2f71e1a6c5251045bbf4dbb1ea5d59fbd0eb2051d02fa2a06207e6c18dae78ab")
+reviewed(lib + earth + nutation + wide, "93b7c23459b30d30922980e9b6d59af9d3717d1be62ae6ece3e60083507cc7df")
+reviewed(events + grazing, "30dd810812ec0c0f6a7b74366e4341a5d7eae441ec8458f2ab4dadbaaa6fbc7f")
 reviewed(calendar, "4603148b50885628e4e13f3197d84dc62a48197fc18269b1851ccdaff731e69c")
 reviewed(delta_t, "04f6e31d8ef4e1597a3337959c2e0c9776afe333d9dade87df111cd8e57566a4")
-reviewed(sky, "e45366159615c8b66a6f3d9bbdf4ab6f8ea11f27375880e2daf2a160bd392451")
+reviewed(sky, "da1b769212ef0c00ccc639613fbff1555cf2330c1b99f26894e0cb8e140da917")
 reviewed(position, "b878fa44ccd8ba5e7e4abc3df0e85d91b86c69813234815f060b0e2502667b63")
 reviewed(clock, "f5b1094de669e790a5044b1461453a66885eae5f795f47560bd0a7506cb3cac2")
 reviewed(site, "465346dc1334a9f3166e3d0ee7e4fdb7267fbb8c6e88f08e30076d482d4f1a5c")
@@ -124,23 +126,23 @@ class Bound:
     def __add__(self, other):
         if not self.peak or not other.peak:
             return self if self.peak else other
-        return Bound(self.size + other.size, self.error + other.error).rounded()
+        return type(self)(self.size + other.size, self.error + other.error).rounded()
 
     # Counting a product rounding before every addition also covers a fused operation.
     def __mul__(self, other):
         size = self.size * other.size
-        return Bound(size, self.peak * other.peak - size).rounded()
+        return type(self)(size, self.peak * other.peak - size).rounded()
 
     def divided(self, exact):
         assert exact > 0 and binary(exact) == exact
-        return Bound(Q(self.size) / exact, self.error / exact).rounded()
+        return type(self)(Q(self.size) / exact, self.error / exact).rounded()
 
     def ratio(self, denominator, minimum):
         """Here minimum bounds the magnitude of the ideal denominator from below."""
         assert minimum > denominator.error
         size = self.size / minimum
         error = (self.error + size * denominator.error) / (minimum - denominator.error)
-        return Bound(size, error).rounded()
+        return type(self)(size, error).rounded()
 
 
 def literal(x):
@@ -310,7 +312,8 @@ def check_trig_constant(value, argument, *, sine=False):
 
 earth_rows = dict(tables(earth, 3))
 # The only L5 term is constant. Keep the SPA coefficient in the real model.
-earth_rows["L5"] = [(Q(1), Q("3.14"), Q(0))]
+earth_rows["L5"] = [(Q(1), decimal(earth, "L5_PHASE"), Q(0))]
+assert earth_rows["L5"][0][1] == Q("3.14")
 check_trig_constant(decimal(earth, "L5"), earth_rows["L5"][0][1])
 scale = constant(earth, "SCALE")
 orders = {"L": 6, "B": 2, "R": 5}
@@ -512,8 +515,10 @@ ARCSECONDS = constant(sky, "ARCSECONDS_PER_DEGREE")
 
 
 def tilt_coefficients():
-    divisor, *coefficients = literals(sky, "mean_obliquity_of_ecliptic_arcseconds")
-    assert divisor == 10 and len(coefficients) == 11
+    divisor, initial = literals(sky, "mean_obliquity_of_ecliptic_arcseconds")
+    row = re.search(r"const MEAN_TILT: .*? = \[(.*?)\];", sky, re.S)[1]
+    coefficients = [Q(v.strip()) for v in row.split(",") if v.strip()]
+    assert divisor == 10 and initial == 0 and len(coefficients) == 11
     return list(reversed(coefficients))
 
 
@@ -551,7 +556,8 @@ jc = days.divided(CENTURY)
 sidereal_divisor = constant(sky, "SIDEREAL_CUBIC_DIVISOR")
 quadratic = literal(decimal(sky, "SIDEREAL_QUADRATIC"))
 sidereal_drift = literal(decimal(sky, "SIDEREAL_DRIFT"))
-numerator, sidereal_at_j2000 = literals(sky, "sidereal_rotation")
+sidereal_at_j2000 = decimal(sky, "SIDEREAL_ORIGIN")
+numerator, = literals(sky, "sidereal_rotation")
 assert numerator == -1
 cubic = literal(numerator / sidereal_divisor) * jc + quadratic
 polynomial = jc * jc * cubic + literal(sidereal_at_j2000)
@@ -560,6 +566,153 @@ mean = wrap(sidereal_drift * days + rotation)
 apparent = psi * cos_eps + mean
 hour = wrap(apparent + Bound(TURN / 2) + ra)
 check("local hour angle from UTC (circular deg)", hour.error, "3.8e-9")
+
+
+class Pair(Bound):
+    """Two-component arithmetic. See NUMERICS.md for the local error budget."""
+
+    def rounded(self):
+        # Round bounds outward on a fine dyadic grid to limit fraction sizes.
+        assert self.peak < 2**64
+        grid = 2**160
+        error = self.error + max(1, self.peak) * Q(1, 2**96)
+        return Pair(Q(ceil(self.size * grid), grid), Q(ceil(error * grid), grid))
+
+
+def recovered(value, factor):
+    """The rounded scaled table entry recovers its exact printed integer."""
+    exact = factor * value
+    assert exact.denominator == 1 and abs(exact) < 2**53
+    assert abs(binary(binary(value) * factor) - exact) < Q(1, 2)
+    return Pair(abs(exact))
+
+
+def pair_pi():
+    high = binary(decimal(wide, "PI_HIGH"))
+    low = binary(decimal(wide, "PI_LOW"))
+    assert all(binary(p) == high and binary(p - high) == low for p in PI)
+    return Pair(max(PI), max(abs(p - high - low) for p in PI))
+
+
+PAIR_PI = pair_pi()
+PAIR_LIMIT = Q(2**22)
+PAIR_TURN = PAIR_PI * Pair(2)
+
+
+def compensated_cosine_error():
+    """The reduced polynomial on the entire remainder interval."""
+    high = binary(2 * min(PI))
+    turns = ceil(PAIR_LIMIT / high) + 1
+    # The nearest integer uses only the leading components.
+    remainder = high / 2 + rho(PAIR_LIMIT) + high * rho(Q(turns))
+    remainder += turns * max(abs(2 * p - high) for p in PI)
+    reduction = Pair(PAIR_LIMIT) + PAIR_TURN * Pair(turns)
+    small = Pair(remainder + reduction.error)
+    halvings, terms = integer(wide, "HALVINGS"), integer(wide, "TERMS")
+    for _ in range(halvings):
+        small *= Pair(Q(1, 2))
+    square = small * (small * Pair(1))
+    value, coefficient = Pair(1), 1
+    for degree in range(2 * terms, 0, -2):
+        coefficient *= degree * (degree - 1)
+        assert binary(Q(coefficient)) == coefficient
+        value = value * square + Pair(coefficient)
+    twice = value.divided(Q(coefficient, 2))
+    order = 2 * terms + 2
+    tail = small.size**order / factorial(order)
+    twice = Pair(2, twice.error + 2 * tail)
+    for _ in range(halvings):
+        twice = Pair(2, (twice * twice + Pair(2)).error)
+    return (twice * Pair(Q(1, 2))).error
+
+
+PAIR_COSINE = compensated_cosine_error()
+
+
+def grazing_samples():
+    """Use exact binary64 day anchors, coordinates, center and supplied ΔT."""
+    def trig(angle):
+        # sin(x) is evaluated as cos(x - π/2). Also covers the cosine.
+        shifted = angle + PAIR_PI * Pair(Q(1, 2))
+        assert shifted.peak < PAIR_LIMIT
+        # Account for the rounded remainder through the unit Lipschitz bound.
+        turns = ceil(shifted.peak / binary(2 * min(PI))) + 1
+        reduced = shifted + PAIR_TURN * Pair(turns)
+        return Pair(1, reduced.error + PAIR_COSINE)
+
+    def printed(x, factor):
+        return recovered(x, factor).divided(factor)
+
+    seconds = integer(calendar, "SECONDS_PER_DAY")
+    step = constant(grazing, "STEP_SECONDS")
+    radius = constant(grazing, "RADIUS")
+    assert radius == 4 and all(binary(i * step) == i * step for i in range(1, 5))
+    phase = Pair(2) + (Pair(2) + Pair(step * radius).divided(seconds))
+    date = Pair(DAYS) + phase
+    jc = date.divided(CENTURY)
+    t = (date + Pair(seconds).divided(seconds)).divided(CENTURY)
+    assert t.peak < T
+    q = t.divided(10)
+    rad = PAIR_PI.divided(180)
+
+    sums = {}
+    for name, rows in earth_rows.items():
+        total = Pair(constant(earth, "L1_BASE") if name == "L1" else 0)
+        for a, b, c in rows:
+            assert binary(a) == a
+            angle = (q * recovered(c, scale) + recovered(b, scale)).divided(scale)
+            total += trig(angle) * Pair(abs(a))
+        sums[name] = total
+    orbit = {p: horner(q, [sums[f"{p}{i}"] for i in range(n)]).divided(scale) for p, n in orders.items()}
+    distance = orbit["R"]
+    minimum = 2 * earth_rows["R0"][0][0] / scale - distance.size
+    assert minimum - distance.error > Q("0.978") and distance.peak < Q("1.023")
+
+    fundamental = []
+    units = constant(nutation, "ANGLE_SCALE")
+    for line, polynomial in zip(cubics, polynomials, strict=True):
+        base, linear, quadratic, cubic = map(Q, line.split(","))
+        divisor = 1 / polynomial[-1].size
+        assert divisor.denominator == 1
+        assert abs(abs(binary(1 / binary(cubic))) - divisor) < Q(1, 2)
+        value = t.divided(divisor) + printed(quadratic, units)
+        fundamental.append((value * t + printed(linear, units)) * t + printed(base, units))
+    longitude, tilt = Pair(0), Pair(0)
+    weights_scale = constant(nutation, "WEIGHT_SCALE")
+    for *weights, a, b, c, d in nutation_terms:
+        assert all(binary(w) == w for w in (*weights, a, c))
+        angle = sum((x * Pair(abs(w)) for x, w in zip(fundamental, weights, strict=True)), Pair(0))
+        component = trig(angle * rad)
+        longitude += component * (printed(b, weights_scale) * t + Pair(abs(a)))
+        tilt += component * (printed(d, weights_scale) * t + Pair(abs(c)))
+    unit = constant(nutation, "UNITS_PER_DEGREE")
+    longitude = longitude.divided(unit)
+    tilt = tilt.divided(unit)
+    coefficients = [printed(k, constant(sky, "MILLIARCSECONDS")) for k in tilt_coefficients()]
+    obliquity = horner(q.divided(10), coefficients).divided(ARCSECONDS) + tilt
+    aberration = printed(decimal(sky, "ABERRATION_ARCSECONDS"), constant(grazing, "ABERRATION_SCALE"))
+    aberration = aberration.divided(ARCSECONDS).ratio(distance, minimum)
+    solar = trig(orbit["L"] + PAIR_PI + (longitude + aberration) * rad)
+    latitude = trig(orbit["B"] * Pair(1))
+    tilt = trig(obliquity * rad)
+
+    spin_scale = constant(sky, "SIDEREAL_SCALE")
+    rotation = printed(sidereal_at_j2000, spin_scale) + printed(sidereal_drift.size, spin_scale) * date
+    correction = printed(decimal(sky, "SIDEREAL_QUADRATIC"), spin_scale) + jc.divided(sidereal_divisor)
+    rotation = rotation + phase * Pair(TURN) + jc * jc * correction
+    sky_angle = trig((rotation + Pair(180) + longitude * tilt) * rad)
+    phi = trig(Pair(90) * rad)
+    horizon = printed(decimal(site, "SUN_ELEVATION_AT_HORIZON_DEGREES"), constant(grazing, "HORIZON_SCALE"))
+    x = solar * latitude
+    y = x * tilt + latitude * tilt * Pair(1)
+    z = x * tilt + latitude * tilt
+    horizontal = x * sky_angle + y * sky_angle
+    clearance = phi * horizontal + phi * z + trig(horizon * rad)
+    return clearance.error
+
+
+SAMPLE_ERROR = grazing_samples()
+check("grazing sample before rounding to binary64 (sine)", SAMPLE_ERROR, "2e-22")
 
 
 def equation_of_time():
@@ -748,37 +901,99 @@ def full_input_range():
 full_input_range()
 
 
-@dataclass(frozen=True)
-class Jet:
-    """Absolute bounds for a function and its first three derivatives per day."""
+class Jet(tuple):
+    """Bounds for a function and its derivatives per day, in increasing order."""
 
-    value: Q
-    first: Q = Q(0)
-    second: Q = Q(0)
-    third: Q = Q(0)
+    def __new__(cls, value, first=0):
+        return cls.bounds([Q(value), Q(first)] + [Q(0)] * 7)
 
-    def __add__(self, b):
-        return Jet(self.value + b.value, self.first + b.first, self.second + b.second, self.third + b.third)
+    @classmethod
+    def bounds(cls, values):
+        return tuple.__new__(cls, values)
 
-    def __mul__(self, b):
-        return Jet(
-            self.value * b.value,
-            self.value * b.first + self.first * b.value,
-            self.value * b.second + 2 * self.first * b.first + self.second * b.value,
-            self.value * b.third + 3 * (self.first * b.second + self.second * b.first) + self.third * b.value,
+    @property
+    def value(self):
+        return self[0]
+
+    @property
+    def first(self):
+        return self[1]
+
+    @property
+    def second(self):
+        return self[2]
+
+    @property
+    def third(self):
+        return self[3]
+
+    def __add__(self, other):
+        # A composition of order three retains just the common prefix.
+        return Jet.bounds(a + b for a, b in zip(self, other))
+
+    def __mul__(self, other):
+        return Jet.bounds(
+            sum(comb(n, k) * self[k] * other[n - k] for k in range(n + 1))
+            for n in range(min(len(self), len(other)))
         )
 
     def compose(self, g):
-        """Bounds on g(self) from bounds on g over the range of self."""
-        return Jet(
-            g.value,
-            g.first * self.first,
-            g.first * self.second + g.second * self.first**2,
-            g.first * self.third + 3 * g.second * self.first * self.second + g.third * self.first**3,
-        )
+        """Bounds through order three when only the quadratic interpolant needs them."""
+        return Jet.bounds((
+            g[0],
+            g[1] * self.first,
+            g[1] * self.second + g[2] * self.first**2,
+            g[1] * self.third + 3 * g[2] * self.first * self.second + g[3] * self.first**3,
+        ))
 
     def trig(self, *, sine=False):
-        return self.compose(Jet(min(1, self.value) if sine else 1, 1, 1, 1))
+        # Bound both sine and cosine using (sin f)' = f' cos f and its counterpart.
+        result = [Q(1)]
+        for n in range(1, len(self)):
+            result.append(sum(comb(n - 1, k - 1) * self[k] * result[n - k] for k in range(1, n + 1)))
+        if sine:
+            result[0] = min(1, self.value)
+        return Jet.bounds(result)
+
+    def reciprocal(self, minimum):
+        # Every derivative of positive order of f · (1/f) vanishes.
+        result = [1 / minimum]
+        for n in range(1, len(self)):
+            tail = sum(comb(n, k) * self[k] * result[n - k] for k in range(1, n + 1))
+            result.append(tail / minimum)
+        return Jet.bounds(result)
+
+
+def grazing_interpolation(derivative):
+    """Error in the sine difference at a normalized binary64 offset in [-4, 4]."""
+    step = constant(grazing, "STEP_SECONDS") / integer(calendar, "SECONDS_PER_DAY")
+    # Bound ∏|x² - k²| on each unit interval in x².
+    product_bound = max(
+        prod(max(abs(i - k * k), abs(i + 1 - k * k)) for k in range(1, 5))
+        for i in range(16)
+    )
+    remainder = derivative * step**8 * product_bound / factorial(8)
+
+    # Reconstruct the coefficients of both cubics, retaining the roundoff
+    # introduced by the sine samples, divided differences and expansion.
+    sample = Bound(2, SAMPLE_ERROR).rounded()
+    mean = (sample + sample).divided(2)
+
+    def fit(a, b, c, d):
+        ab, bc, cd = (b + a).divided(3), (c + b).divided(5), (d + c).divided(7)
+        abc, bcd = (bc + ab).divided(8), (cd + bc).divided(12)
+        last = (bcd + abc).divided(15)
+        inner = last * Bound(9) + abc
+        constant = inner * Bound(4) + ab
+        linear = last * Bound(4) + inner
+        return [a + constant, constant + linear, linear + last, last]
+
+    even = fit(*([mean] * 4))
+    odd = fit(*(mean.divided(i) for i in range(1, 5)))
+    coefficients = [v for pair in zip(even, odd, strict=True) for v in pair]
+    arithmetic = horner(Bound(4), coefficients).error
+    check("grazing interpolation remainder (sine)", remainder, "3e-23")
+    check("grazing curve including binary64 roundoff (sine)", remainder + arithmetic, "3e-12")
 
 
 def daily_motion():
@@ -808,13 +1023,22 @@ def daily_motion():
     arcsec = Jet(rad / ARCSECONDS)
     tilt = horner(q * Jet(Q(1, 10)), [Jet(abs(c)) for c in tilt_coefficients()]) * arcsec + ob
 
-    inv = orbit["R"].compose(Jet(1 / lower, 1 / lower**2, 2 / lower**3, 6 / lower**4))
+    inv = orbit["R"].reciprocal(lower)
     solar = orbit["L"] + lon + inv * Jet(decimal(sky, "ABERRATION_ARCSECONDS")) * arcsec
     latitude = orbit["B"]
 
     # Each rotation has operator norm one, as do the nonzero derivatives
     # with respect to its angle. Projecting can only decrease the norm.
     vector = solar.trig() * latitude.trig() * tilt.trig()
+    # Rotate to the observer's meridian using equation 28. Only derivatives
+    # enter the rotation, so the fixed longitude and offset disappear.
+    ut = Jet(DAYS, 1)
+    jc = ut * Jet(1 / CENTURY)
+    spin = ut * Jet(TURN + sidereal_drift.size)
+    spin += jc * jc * (Jet(quadratic.size) + jc * Jet(1 / sidereal_divisor))
+    apparent = spin * Jet(rad) + lon * tilt.trig()
+    grazing_interpolation((vector * apparent.trig())[8])
+
     north = tilt.trig(sine=True) * latitude.trig() * solar.trig()
     north += latitude.trig(sine=True) * tilt.trig()
     z, r = north.value, RADIUS_FLOOR
@@ -822,8 +1046,8 @@ def daily_motion():
 
     # Choose the local branch of Im(log(x + i*y)) in [-pi, pi] at the
     # point of differentiation. Every lift has the same derivatives.
-    alpha = vector.compose(Jet(max(PI), 1 / r, 1 / r**2, 2 / r**3)) + lon * tilt.trig()
-    delta = north.compose(Jet(1, 1 / r, z / r**3, (1 + 2 * z * z) / r**5))
+    alpha = vector.compose((max(PI), 1 / r, 1 / r**2, 2 / r**3)) + lon * tilt.trig()
+    delta = north.compose((1, 1 / r, z / r**3, (1 + 2 * z * z) / r**5))
     return alpha * Jet(deg), delta * Jet(deg), tilt.value, z
 
 
