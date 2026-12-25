@@ -6,10 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/),
 
 ## [Unreleased]
 
+## [0.1.0-alpha.2] - 2026-12-25
+
+This experimental release runs on x86-64-v3 Linux. Install the system time zone database (`tzdata`), verify the archive with `sha256sum -c SHA256SUMS`, then extract it and run `./helioxide-rattle` for the current solar position and events in Alicante.
+
+### Added
+
+- Reuse a parsed time zone with `zone::parse`, `Table::offset` and `Table::day_start`. ([#72](https://github.com/Kuenlun/helioxide/pull/72))
+- Compare every field in the 4,096 Rattle reference cases against Rust with `./rattle/helioxide csv | cargo bench --locked --bench spa -- --check-rattle`. ([#77](https://github.com/Kuenlun/helioxide/pull/77))
+
+### Changed
+
+- Speed up solar position and event calculations by skipping zero-weight nutation terms and reusing trigonometric values. The numerical checker verifies the rounding of the precomputed constants. ([#74](https://github.com/Kuenlun/helioxide/pull/74))
+- Verify that a returned transit belongs to the requested local date and check the direction of polar crossings across the supported calendar. ([#71](https://github.com/Kuenlun/helioxide/pull/71))
+
 ### Fixed
 
-- Report sunrise or sunset near the poles when seasonal motion carries the Sun across the horizon beyond a daily minimum.
-- Reject TZif files with unordered transitions, invalid type references or contradictory transition indicators.
+- Report sunrise or sunset near the poles when seasonal motion carries the Sun across the horizon beyond a daily minimum. ([#71](https://github.com/Kuenlun/helioxide/pull/71))
+- Reject TZif files with unordered transitions, invalid type references or contradictory transition indicators. ([#72](https://github.com/Kuenlun/helioxide/pull/72))
+- **Breaking:** Preserve seconds in historical UTC offsets. Parsers of command-line output must accept `±HH:MM:SS` when the offset is not a whole number of minutes. ([#72](https://github.com/Kuenlun/helioxide/pull/72))
+- Check the full x86-64-v3 instruction set before building, update managed compiler links and support Bazelisk installations on another filesystem. ([#78](https://github.com/Kuenlun/helioxide/pull/78))
 
 ## [0.1.0-alpha.1] - 2026-12-25
 
@@ -21,5 +37,6 @@ This first experimental release runs on x86-64-v3 Linux. Install the system time
 - Convert UTC, fixed offsets and IANA time zone data across years -2000 through 6000. The calendar accounts for Julian leap years and the Gregorian reform. ([#61](https://github.com/Kuenlun/helioxide/pull/61))
 - Check the compiled programs against their AnTT contracts, reproduce the numerical bounds and test solar events across the supported dates with `./rattle/helioxide check`. ([#63](https://github.com/Kuenlun/helioxide/pull/63))
 
-[Unreleased]: https://github.com/Kuenlun/helioxide/compare/rattle-v0.1.0-alpha.1...58-rattle
+[Unreleased]: https://github.com/Kuenlun/helioxide/compare/rattle-v0.1.0-alpha.2...58-rattle
+[0.1.0-alpha.2]: https://github.com/Kuenlun/helioxide/compare/rattle-v0.1.0-alpha.1...rattle-v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/Kuenlun/helioxide/releases/tag/rattle-v0.1.0-alpha.1
