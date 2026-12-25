@@ -2,14 +2,12 @@
 // helioxide - Rust implementation of NREL Solar Position Algorithm (SPA)
 // Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
 
-#![expect(
-    unused_crate_dependencies,
-    reason = "This test runs the executable as a subprocess and does not directly use the library or its dependencies."
-)]
-
 //! Verify the example executable's solar report.
 
 use std::process::Command;
+
+use helioxide::{SpaDateTime, julian::julian_day};
+use jiff::ZonedDateTime;
 
 #[test]
 fn closed_output_pipe_returns_an_error() -> std::io::Result<()> {
@@ -31,7 +29,7 @@ fn closed_output_pipe_returns_an_error() -> std::io::Result<()> {
 }
 
 #[test]
-fn binary_runs_and_prints_expected_output_markers() -> Result<(), Box<dyn std::error::Error>> {
+fn report_matches_the_printed_instant() -> Result<(), Box<dyn std::error::Error>> {
     let output = Command::new(env!("CARGO_BIN_EXE_helioxide")).output()?;
 
     assert!(
@@ -42,9 +40,16 @@ fn binary_runs_and_prints_expected_output_markers() -> Result<(), Box<dyn std::e
     );
 
     let stdout = String::from_utf8(output.stdout)?;
+    let mut lines = stdout.lines();
+    let now = lines
+        .next()
+        .and_then(|line| line.strip_prefix("Now: "))
+        .ok_or("missing report timestamp")?
+        .parse::<ZonedDateTime>()?;
+    let expected = format!("Julian Day: {}", julian_day(&SpaDateTime::new(now)));
+    assert_eq!(lines.next(), Some(expected.as_str()));
+
     for marker in [
-        "Now:",
-        "Julian Day:",
         "Julian Ephemeris Day:",
         "Julian Century:",
         "Julian Ephemeris Century:",

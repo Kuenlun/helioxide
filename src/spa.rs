@@ -4,12 +4,9 @@
 
 //! Observer, receiving surface and solar position.
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use crate::time::{SpaTimeError, validate_spa_time};
-
-use thiserror::Error;
-
 use crate::{
     SpaDateTime, equation_of_time, geocentric, horizontal, hour_angle, incidence, julian, nutation,
     parallax, sidereal,
@@ -166,27 +163,49 @@ impl Observer {
 }
 
 /// Invalid geographic or atmospheric observer input.
-#[derive(Debug, Clone, PartialEq, Error)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ObserverError {
     /// Latitude is non-finite or outside [-90, 90] degrees.
-    #[error("latitude {0}° must lie in [-90°, 90°] and be finite")]
     InvalidLatitude(f64),
     /// Longitude is non-finite or outside [-180, 180] degrees.
-    #[error("longitude {0}° must lie in [-180°, 180°] and be finite")]
     InvalidLongitude(f64),
     /// Elevation is non-finite.
-    #[error("elevation {0} m must be finite")]
     InvalidElevation(f64),
     /// Pressure is non-finite or outside [0, 5000] millibars.
-    #[error("pressure {0} mbar must lie in [0, 5000] mbar and be finite")]
     InvalidPressure(f64),
     /// Temperature is non-finite or outside (-273, 6000] degrees Celsius.
-    #[error(
-        "temperature {0} °C must lie in (-273, 6000] °C and be finite \
-         (equation 42's denominator 273 + T vanishes at -273 °C)"
-    )]
     InvalidTemperature(f64),
 }
+
+impl fmt::Display for ObserverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLatitude(value) => {
+                write!(f, "latitude {value}° must lie in [-90°, 90°] and be finite")
+            }
+            Self::InvalidLongitude(value) => write!(
+                f,
+                "longitude {value}° must lie in [-180°, 180°] and be finite"
+            ),
+            Self::InvalidElevation(value) => write!(f, "elevation {value} m must be finite"),
+            Self::InvalidPressure(value) => write!(
+                f,
+                "pressure {value} mbar must lie in [0, {}] mbar and be finite",
+                Observer::MAX_PRESSURE_MILLIBARS
+            ),
+            Self::InvalidTemperature(value) => write!(
+                f,
+                "temperature {value} °C must lie in ({floor}, {}] °C and be finite \
+                 (equation 42's denominator {} + T vanishes at {floor} °C)",
+                Observer::MAX_TEMPERATURE_CELSIUS,
+                horizontal::KELVIN_OFFSET_FROM_CELSIUS,
+                floor = Observer::TEMPERATURE_FLOOR_CELSIUS_EXCLUSIVE
+            ),
+        }
+    }
+}
+
+impl Error for ObserverError {}
 
 /// Tilted surface for the angle-of-incidence calculation (section 3.16).
 ///
@@ -249,15 +268,29 @@ impl Default for Surface {
 }
 
 /// Invalid collector orientation.
-#[derive(Debug, Clone, PartialEq, Error)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SurfaceError {
     /// Slope is non-finite or outside [0, 180] degrees.
-    #[error("slope {0}° must lie in [0°, 180°] and be finite")]
     InvalidSlope(f64),
     /// Azimuth rotation is non-finite or outside [-180, 180] degrees.
-    #[error("azimuth rotation {0}° must lie in [-180°, 180°] and be finite")]
     InvalidAzimuthRotation(f64),
 }
+
+impl fmt::Display for SurfaceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSlope(value) => {
+                write!(f, "slope {value}° must lie in [0°, 180°] and be finite")
+            }
+            Self::InvalidAzimuthRotation(value) => write!(
+                f,
+                "azimuth rotation {value}° must lie in [-180°, 180°] and be finite"
+            ),
+        }
+    }
+}
+
+impl Error for SurfaceError {}
 
 /// Solar coordinates and intermediate quantities in report order.
 #[derive(Debug, Clone, Copy, PartialEq)]
