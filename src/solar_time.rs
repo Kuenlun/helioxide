@@ -238,7 +238,8 @@ pub fn sunrise_or_sunset_time(
 ///
 /// Each horizon crossing is optional independently, including polar transitions
 /// with only one event. Events belong to the solar rotation around the selected
-/// transit and can cross a civil date boundary. `transit` is always populated.
+/// transit and can cross a civil date boundary. If the Sun crosses twice in
+/// the same direction, the crossing adjacent to the daily maximum takes precedence.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SolarDay {
     /// Solar noon in the input timezone.
@@ -289,7 +290,7 @@ impl SolarDay {
         let model = EventModel::new(ut, delta_t_seconds, observer);
         let transit_event = model.transit();
         let (sunrise_event, sunset_event) =
-            model.horizon_events(transit_event, observer.latitude());
+            model.horizon_events(transit_event, observer.latitude(), ut, delta_t_seconds);
 
         let day = Self::from_events(
             utc_anchor,
@@ -410,6 +411,12 @@ struct RefinedEvent {
     interpolated_declination: f64,
 }
 
+#[derive(Clone, Copy)]
+struct HorizonPoint {
+    fraction: f64,
+    above: bool,
+}
+
 struct EventModel {
     sidereal: f64,
     rotation: f64,
@@ -497,18 +504,72 @@ impl EventModel {
         (altitude_sine, rate)
     }
 
-    fn transit(&self) -> RefinedEvent {
-        let mut fraction = self.center;
+    fn meridian(&self, mut fraction: f64, target: f64) -> f64 {
         for _ in 0..TRANSIT_REFINEMENT_STEPS {
-            fraction = sun_transit_time(fraction, signed_hour_angle(self.hour_angle(fraction)));
+            let error = signed_hour_angle(self.hour_angle(fraction) - target);
+            fraction = sun_transit_time(fraction, error);
         }
-        self.coordinates_at(fraction)
+        fraction
+    }
+
+    fn transit(&self) -> RefinedEvent {
+        self.coordinates_at(self.meridian(self.center, 0.0))
+    }
+
+    fn point(&self, fraction: f64) -> HorizonPoint {
+        HorizonPoint {
+            fraction,
+            above: self.altitude_sine_at(fraction) > self.horizon_sine,
+        }
+    }
+
+    fn lower_transit(
+        &self,
+        ut: JulianDate,
+        delta_t: f64,
+        latitude: f64,
+        estimate: f64,
+    ) -> HorizonPoint {
+        let fraction = self.meridian(estimate, HALF_REVOLUTION_DEGREES);
+        let delta = self.delta.value(fraction - self.center);
+        let height = (latitude + delta).abs() - 90.0_f64;
+        if (height - SUN_ELEVATION_AT_HORIZON_DEGREES).abs() > SPA_UNCERTAINTY_DEGREES {
+            return HorizonPoint {
+                fraction,
+                above: height > SUN_ELEVATION_AT_HORIZON_DEGREES,
+            };
+        }
+
+        // Adjacent days fit different quadratics. Resolve a close call from
+        // the same mean solar midnight so both see the same horizon side.
+        let phase = 0.5_f64 - self.longitude / FULL_REVOLUTION_DEGREES;
+        let shift = (ut.phase + estimate - phase).round();
+        let midnight = JulianDate {
+            noon: ut.noon + shift,
+            phase,
+        };
+        let start = midnight.add_seconds(delta_t);
+        let sidereal = sidereal_rotation(midnight.days_since_j2000(0.0), phase);
+        let rotation = sidereal_rate(midnight.century_at(0.0));
+        let mut offset = 0.0_f64;
+        for _ in 0..TRANSIT_REFINEMENT_STEPS {
+            let (alpha, _) = event_coordinates(start, offset);
+            let hour = rotation.mul_add(offset, sidereal) + self.longitude - alpha;
+            offset = sun_transit_time(offset, signed_hour_angle(hour - HALF_REVOLUTION_DEGREES));
+        }
+        let (_, delta) = event_coordinates(start, offset);
+        HorizonPoint {
+            fraction: shift + (phase - ut.phase) + offset,
+            above: (latitude + delta).abs() - 90.0_f64 > SUN_ELEVATION_AT_HORIZON_DEGREES,
+        }
     }
 
     fn horizon_events(
         &self,
         noon: RefinedEvent,
         latitude: f64,
+        ut: JulianDate,
+        delta_t: f64,
     ) -> (Option<RefinedEvent>, Option<RefinedEvent>) {
         let transit = noon.fraction_of_day;
         // Bound declination over the whole search interval using the
@@ -528,7 +589,6 @@ impl EventModel {
         let lower = transit - 0.5_f64;
         let upper = transit + 0.5_f64;
         // Bound the departure from the opposite meridian after half a day.
-        // Only a grazing horizon needs three explicit altitude evaluations.
         let residual = noon.local_hour_angle.abs() + SPA_UNCERTAINTY_DEGREES;
         let rate = self.rotation - FULL_REVOLUTION_DEGREES - self.mean_alpha.rate(offset);
         let phase = self
@@ -537,11 +597,7 @@ impl EventModel {
             .abs()
             .mul_add(0.125, rate.abs().mul_add(0.5, residual));
         let separated = meridian - residual > horizon && opposite + drift + phase < horizon;
-        if separated
-            || (self.altitude_sine_at(lower) < self.horizon_sine
-                && self.altitude_sine_at(transit) > self.horizon_sine
-                && self.altitude_sine_at(upper) < self.horizon_sine)
-        {
+        if separated {
             // A4 to A6 give a close initial estimate. Keep the date offset
             // when either crossing falls outside this civil day.
             let offset = self.arc;
@@ -550,6 +606,9 @@ impl EventModel {
                 Some(self.refine_crossing(transit, upper, transit + offset, false)),
             );
         }
+
+        let lower = self.lower_transit(ut, delta_t, latitude, lower);
+        let upper = self.lower_transit(ut, delta_t, latitude, upper);
 
         // Close to a pole the seasonal motion can dominate the daily rotation.
         let morning_rate = self.altitude_rate_at(transit - 0.25_f64);
@@ -567,26 +626,38 @@ impl EventModel {
         let minimum_before = self.extremum(transit - SEARCH_RADIUS, transit - 0.25_f64, false);
         let maximum = self.extremum(transit - 0.25_f64, transit + 0.25_f64, true);
         let minimum_after = self.extremum(transit + 0.25_f64, transit + SEARCH_RADIUS, false);
-        // A minimum can drift inside the twelve-hour window. Seasonal motion
-        // can then carry the Sun across the horizon on its outer side.
+        // Clip each search at its lower transit. Seasonal drift can put two
+        // crossings on one side, with the primary one next to the daily maximum.
+        let before = if minimum_before > lower.fraction {
+            self.point(minimum_before)
+        } else {
+            lower
+        };
+        let center = self.point(maximum);
+        let after = if minimum_after < upper.fraction {
+            self.point(minimum_after)
+        } else {
+            upper
+        };
         (
-            self.crossing(minimum_before, maximum, true)
-                .or_else(|| self.crossing(minimum_after, upper, true)),
-            self.crossing(maximum, minimum_after, false)
-                .or_else(|| self.crossing(lower, minimum_before, false)),
+            self.crossing(before, center, true)
+                .or_else(|| self.crossing(after, upper, true)),
+            self.crossing(center, after, false)
+                .or_else(|| self.crossing(lower, before, false)),
         )
     }
 
-    fn crossing(&self, lower: f64, upper: f64, rising: bool) -> Option<RefinedEvent> {
-        if lower >= upper {
+    fn crossing(
+        &self,
+        lower: HorizonPoint,
+        upper: HorizonPoint,
+        rising: bool,
+    ) -> Option<RefinedEvent> {
+        if lower.above == rising || upper.above != rising {
             return None;
         }
-        let lower_height = self.altitude_sine_at(lower) - self.horizon_sine;
-        let upper_height = self.altitude_sine_at(upper) - self.horizon_sine;
-        let brackets_rise = lower_height < 0.0_f64 && upper_height > 0.0_f64;
-        let brackets_set = lower_height > 0.0_f64 && upper_height < 0.0_f64;
-        let bracketed = if rising { brackets_rise } else { brackets_set };
-        bracketed.then(|| self.refine_crossing(lower, upper, f64::midpoint(lower, upper), rising))
+        let middle = f64::midpoint(lower.fraction, upper.fraction);
+        Some(self.refine_crossing(lower.fraction, upper.fraction, middle, rising))
     }
 
     fn refine_crossing(
@@ -1399,10 +1470,16 @@ mod tests {
     }
 
     #[test]
-    fn seasonal_drift_can_cross_the_horizon_beyond_the_daily_minimum() {
-        for (year, day, latitude, longitude, rising) in [
-            (2026, 18, 89.935_f64, 90.0_f64, true),
-            (2024, 22, -89.935_f64, 0.0_f64, false),
+    fn seasonal_crossings_belong_to_only_one_solar_rotation() {
+        // At 120° E these sunrises straddle the lower transit but all
+        // fall inside overlapping twelve-hour windows around adjacent noons.
+        for (year, day, adjacent, latitude, longitude, rising) in [
+            (2026, 18, 19, 89.935_f64, 90.0_f64, true),
+            (2024, 22, 21, -89.935_f64, 0.0_f64, false),
+            (2026, 18, 19, 89.935_1_f64, 120.0_f64, true),
+            (2026, 19, 18, 89.935_05_f64, 120.0_f64, true),
+            // Separate daily interpolants disagree on the side at this latitude.
+            (2026, 19, 18, 89.935_071_414_237_97_f64, 120.0_f64, true),
         ] {
             let time = SpaDateTime::new(utc(year, 3, day, 12, 0, 0));
             let site = Observer::try_at_sea_level_isa(latitude, longitude).unwrap();
@@ -1414,7 +1491,30 @@ mod tests {
             let after = position_altitude(&event + SignedDuration::from_mins(1), site);
             assert_eq!(before < SUN_ELEVATION_AT_HORIZON_DEGREES, rising);
             assert_eq!(after > SUN_ELEVATION_AT_HORIZON_DEGREES, rising);
+            let neighbor = SpaDateTime::new(utc(year, 3, adjacent, 12, 0, 0));
+            let other = SolarDay::compute_with_delta_t(&neighbor, 69.1, site).unwrap();
+            assert!(other.sunrise.is_none() && other.sunset.is_none());
         }
+    }
+
+    #[test]
+    fn three_polar_crossings_prefer_the_pair_around_the_maximum() {
+        let site = Observer::try_at_sea_level_isa(89.903, 90.0).unwrap();
+        let time = SpaDateTime::new(utc(2026, 3, 18, 12, 0, 0));
+        let events = SolarDay::compute_with_delta_t(&time, 69.1, site).unwrap();
+        assert_eq!(events.sunrise.unwrap().hour(), 6);
+        assert_eq!(events.sunset.unwrap().hour(), 12);
+        // The second sunrise is just before the lower transit at 18:07 UTC.
+        let height = |minute| position_altitude(utc(2026, 3, 18, 18, minute, 0), site);
+        assert!(height(3) < SUN_ELEVATION_AT_HORIZON_DEGREES);
+        assert!(height(6) > SUN_ELEVATION_AT_HORIZON_DEGREES);
+        let next = SpaDateTime::new(utc(2026, 3, 19, 12, 0, 0));
+        assert!(
+            SolarDay::compute_with_delta_t(&next, 69.1, site)
+                .unwrap()
+                .sunrise
+                .is_none()
+        );
     }
 
     #[test]

@@ -72,7 +72,7 @@ def reviewed(contents, digest):
 
 
 reviewed(lib + earth + nutation, "738f614e9407b13ed0ab55f4c81c25c7c6d15c5fd8a877fc1a14db32136f9172")
-reviewed(events, "39796da37c062497a32c8c0981489d503f45aa5852df8451c204a7716cf6b8d5")
+reviewed(events, "5312e84d70fded4d3c904faac2b90c450a1dd304dc3f5c1710d5cf6e7156c8c3")
 reviewed(calendar, "4603148b50885628e4e13f3197d84dc62a48197fc18269b1851ccdaff731e69c")
 reviewed(delta_t, "04f6e31d8ef4e1597a3337959c2e0c9776afe333d9dade87df111cd8e57566a4")
 reviewed(sky, "e45366159615c8b66a6f3d9bbdf4ab6f8ea11f27375880e2daf2a160bd392451")
@@ -83,7 +83,7 @@ reviewed(types, "0cd9adca9c469aaf20f63285e00b66ee15852e8766ed0070d258cb180dc80e5
 
 
 def integer(contents, name):
-    return int(re.search(rf"const {name}: [iu][0-9]+ = (-?[0-9_]+);", contents)[1])
+    return int(re.search(rf"const {name}: [iu](?:[0-9]+|size) = (-?[0-9_]+);", contents)[1])
 
 
 def spacing(x):
@@ -535,9 +535,9 @@ def equatorial():
     right_ascension = wrap(
         Bound(max(PI), (x.error + east.error) / RADIUS_FLOOR + near64(max(PI))) * TO_DEGREES
     )
-    half = Q(1, 2)
-    assert north.size < half - half**3 / 6  # sin(0.5) exceeds this lower bound
-    declination = Bound(half, north.error / RADIUS_FLOOR + near64(max(PI) / 2)) * TO_DEGREES
+    limit = Q("0.45")
+    assert north.size < limit - limit**3 / 6  # Taylor lower bound on sin(limit)
+    declination = Bound(limit, north.error / RADIUS_FLOOR + near64(max(PI) / 2)) * TO_DEGREES
     return right_ascension, declination, cos_eps, distance, lower * ARCSECONDS
 
 
@@ -857,8 +857,8 @@ def meridian_bound(tilt):
     return binary(margin / TURN)
 
 
-def interpolated(sample, motion, offset, minimum):
-    """Propagate sample errors through the centered quadratic, then add its remainder."""
+def interpolation_rates(sample, motion, minimum):
+    """Bound the first and second divided differences of the centered samples."""
     # The unwrapped change is below two degrees. A raw change outside
     # this threshold can only need one full turn in either direction.
     step = motion.first / 2
@@ -872,9 +872,13 @@ def interpolated(sample, motion, offset, minimum):
 
     # The first and second divided differences use the true derivatives
     # at intermediate points. Bound their rounding errors separately.
+    return Bound(motion.first, slope.error), Bound(motion.second, curvature.error)
+
+
+def interpolated(sample, motion, offset, minimum):
+    """Propagate sample errors through the centered quadratic, then add its remainder."""
+    slope, curvature = interpolation_rates(sample, motion, minimum)
     x = Bound(offset).rounded()
-    slope = Bound(motion.first, slope.error)
-    curvature = Bound(motion.second, curvature.error)
     value = (curvature * (x * Bound(Q(1, 2))) + slope) * x + sample
 
     # The remainder contains |x (x^2-h^2)| for minimum <= h <= 1/2.
@@ -945,19 +949,42 @@ def event_bounds():
     assert slow > 0
     check("transit time relative to the model (s)", noon * day / slow, "0.00085")
 
-    # At |latitude| <= 60 degrees, transit and its two neighbors twelve
-    # hours away always bracket the two crossings. The early polar tests
-    # allow nonnegative drift, so the meridian gap alone excludes them.
+    # At a lower transit the altitude is |latitude + declination| - 90.
+    # Start half a day from noon. Each correction cancels the 360°/day
+    # component of the residual, leaving clock drift and rounding errors.
+    half = Q(1, 2)
+    span = half + rho(Q(2))
+    phase = (deviation + motion_ra.first) * span + noon + TURN * rho(Q(2)) + tick_error
+    elapsed, remaining = span, phase
+    reading = wrap(hour + Bound(TURN / 2)).error + rho(TURN)
+    for _ in range(integer(events, "TRANSIT_STEPS")):
+        assert remaining + reading < TURN / 2
+        step = Bound(remaining, reading).divided(TURN)
+        elapsed += step.peak + rho(Q(2))
+        assert elapsed < width and 1 + margin + elapsed < 2
+        remaining = TURN * (step.error + rho(Q(2))) + (deviation + motion_ra.first) * (step.peak + rho(Q(2)))
+    lower_error = delta.error + motion_dec.first * remaining / slow + 4 * rho(TURN)
+    guard = literal(decimal(events, "SPA_UNCERTAINTY_DEGREES"))
+    assert lower_error < guard.size - guard.error
+
+    # At |latitude| <= 60 degrees, the solar rotation stays on the ordinary
+    # path. Enclose both uncertainty margins in the solver's separation test.
     sin_latitude = Q("0.867")
     assert sin_latitude**2 > Q(3, 4)
     gap = TURN / 4 - 60 - noon_delta.peak
-    assert gap > abs(binary(CUT)) + 3 * rho(TURN)
-    half = Q(1, 2)
-    span = half + rho(Q(2))
+    alpha_slope, alpha_curve = interpolation_rates(alpha, motion_ra, margin)
+    delta_slope, delta_curve = interpolation_rates(dec, motion_dec, margin)
+    drift = delta_curve * Bound(half * width * width) + (delta_curve * Bound(margin) + delta_slope) * Bound(width)
+    guard = literal(decimal(events, "MAX_TRANSIT_RESIDUAL_DEGREES")) + guard
+    rate = Bound(deviation, velocity.error).rounded() + (alpha_curve * Bound(margin) + alpha_slope)
+    departure = alpha_curve * Bound(half**3) + (rate * Bound(half) + guard)
+    # Include the subtractions in the meridian heights and the final additions.
+    assert gap > abs(binary(CUT)) + drift.peak + departure.peak + 4 * rho(TURN)
+
+    # The two samples twelve hours from transit bracket the crossings.
     nearby_hour, nearby_delta = angular_error(span + margin)
     assert nearby_hour.peak <= hour.peak and nearby_delta.peak <= delta.peak
     nearby = arc(nearby_hour, nearby_delta)
-    phase = (deviation + motion_ra.first) * span + noon + TURN * rho(Q(2)) + tick_error
     shift = phase * TO_RADIANS.peak
     # At transit cos(H) >= 1 - shift^2 / 2. At both ends it is <= its negative.
     minimum = half * RADIUS_FLOOR * (1 - shift**2 / 2) - north * sin_latitude

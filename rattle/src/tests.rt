@@ -361,12 +361,18 @@ fn civil_day_events_span_the_calendar_reform_and_julian_leap_days()
 }
 
 #[test]
-fn seasonal_motion_can_cross_the_horizon_beyond_the_daily_minimum()
+fn seasonal_crossings_belong_to_only_one_solar_rotation()
     panics_only_if { ⊤ }
 {
-    for (year, day, latitude, longitude, rising) in [
-        (2026, 18, 89.935, 90.0, true),
-        (2024, 22, -89.935, 0.0, false),
+    // At 120° E these sunrises straddle the lower transit but all
+    // fall inside overlapping twelve-hour windows around adjacent noons.
+    for (year, day, adjacent, latitude, longitude, rising) in [
+        (2026, 18, 19, 89.935, 90.0, true),
+        (2024, 22, 21, -89.935, 0.0, false),
+        (2026, 18, 19, 89.9351, 120.0, true),
+        (2026, 19, 18, 89.93505, 120.0, true),
+        // Separate daily interpolants disagree on the side at this latitude.
+        (2026, 19, 18, 89.93507141423797, 120.0, true),
     ] {
         let time = SpaDateTime::new(utc(year, 3, day, 12)).ok().unwrap();
         let site = Observer::try_at_sea_level_isa(latitude, longitude).ok().unwrap();
@@ -376,7 +382,27 @@ fn seasonal_motion_can_cross_the_horizon_beyond_the_daily_minimum()
         let event = events.sunrise.or(events.sunset).unwrap();
         assert_eq!(altitude(event, site, -60).unwrap() < solar_time::HORIZON, rising);
         assert_eq!(altitude(event, site, 60).unwrap() > solar_time::HORIZON, rising);
+        let neighbor = SpaDateTime::new(utc(year, 3, adjacent, 12)).ok().unwrap();
+        let other = SolarDay::compute_with_delta_t(neighbor, 69.1, site).ok().unwrap();
+        assert!(other.sunrise.is_none() && other.sunset.is_none());
     }
+}
+
+#[test]
+fn three_polar_crossings_prefer_the_pair_around_the_maximum()
+    panics_only_if { ⊤ }
+{
+    let site = Observer::try_at_sea_level_isa(89.903, 90.0).ok().unwrap();
+    let time = SpaDateTime::new(utc(2026, 3, 18, 12)).ok().unwrap();
+    let events = SolarDay::compute_with_delta_t(time, 69.1, site).ok().unwrap();
+    assert_eq!(events.sunrise.unwrap().local.hour, 6);
+    assert_eq!(events.sunset.unwrap().local.hour, 12);
+    // The second sunrise is just before the lower transit at 18:07 UTC.
+    let evening = SpaDateTime::new(utc(2026, 3, 18, 18)).ok().unwrap().datetime().ok().unwrap();
+    assert!(altitude(evening, site, 180).unwrap() < solar_time::HORIZON);
+    assert!(altitude(evening, site, 360).unwrap() > solar_time::HORIZON);
+    let next = SpaDateTime::new(utc(2026, 3, 19, 12)).ok().unwrap();
+    assert!(SolarDay::compute_with_delta_t(next, 69.1, site).ok().unwrap().sunrise.is_none());
 }
 
 #[test]
