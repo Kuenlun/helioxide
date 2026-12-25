@@ -3,6 +3,7 @@
 # Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
 
 set -euo pipefail
+prefix=$(realpath -m -- "${HELIOXIDE_PREFIX:-$HOME/.local}")
 cd "$(dirname "$(realpath "$0")")"
 mode=${1:-check}
 if (( $# > 1 )); then
@@ -35,7 +36,6 @@ if [[ $(uname -sm) != 'Linux x86_64' ]] || ! awk '
     exit 1
 fi
 
-prefix=${HELIOXIDE_PREFIX:-"$HOME/.local"}
 mkdir -p "$prefix/opt/rattle"
 exec 9>"$prefix/opt/rattle/build.lock"
 flock 9
@@ -46,7 +46,7 @@ if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]
     scope=(python3 -I limit.py "${scope[@]}")
 fi
 
-dist=$("${scope[@]}" ./prepare)
+dist=$(HELIOXIDE_PREFIX="$prefix" "${scope[@]}" ./prepare)
 if [[ $mode == setup ]]; then
     printf 'Rattle compiler: %s/rattle/build/rattle\n' "$dist"
     exit 0

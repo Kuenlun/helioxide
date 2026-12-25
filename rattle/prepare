@@ -5,7 +5,7 @@
 # Install a content-pinned compiler, its matching library sources and Bazelisk.
 set -euo pipefail
 
-prefix=$(realpath -m "${HELIOXIDE_PREFIX:-$HOME/.local}")
+prefix=$(realpath -m -- "${HELIOXIDE_PREFIX:-$HOME/.local}")
 revision=3237c1496bb7566637d2bacf51c67d8c984d4e56
 bazelisk_version=1.31.0
 root="$prefix/opt/rattle"

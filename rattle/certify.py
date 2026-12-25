@@ -16,7 +16,10 @@ if not __debug__:
     raise SystemExit("The certificate requires Python assertions")
 
 root = Path(__file__).resolve().parent
-TOKEN = re.compile(r'r(#+)".*?"\1|"(?:\\.|[^"\\])*"|//[^\n]*|/\*', re.S)
+TOKEN = re.compile(
+    r'''b?r(#+)".*?"\1|b?r".*?"|b?"(?:\\.|[^"\\])*"|b?'(?:\\.|[^'\\\n])'|//[^\n]*|/\*''',
+    re.S,
+)
 BLOCK = re.compile(r"/\*|\*/")
 
 
