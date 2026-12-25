@@ -8,8 +8,8 @@ use core::{error::Error, fmt};
 
 use crate::time::{SpaTimeError, validate_spa_time};
 use crate::{
-    SpaDateTime, equation_of_time, geocentric, horizontal, hour_angle, incidence, julian, nutation,
-    parallax, sidereal,
+    Horizon, SpaDateTime, equation_of_time, geocentric, horizontal, hour_angle, incidence, julian,
+    nutation, parallax, sidereal,
 };
 
 /// Geographic and atmospheric description of the observation site.
@@ -395,8 +395,7 @@ impl SolarPosition {
     /// # Errors
     /// Returns [`SpaTimeError`] for a UTC date outside the SPA calendar.
     pub fn compute(datetime: &SpaDateTime, observer: Observer) -> Result<Self, SpaTimeError> {
-        let delta_t = crate::delta_t::spa_delta_t(datetime.utc());
-        Self::compute_with_delta_t(datetime, delta_t, observer)
+        Self::compute_with_horizon(datetime, observer, Horizon::STANDARD)
     }
 
     /// Compute the solar position with an explicit `ΔT = TT − UT1` in seconds.
@@ -407,6 +406,33 @@ impl SolarPosition {
         datetime: &SpaDateTime,
         delta_t: f64,
         observer: Observer,
+    ) -> Result<Self, SpaTimeError> {
+        Self::compute_with_delta_t_and_horizon(datetime, delta_t, observer, Horizon::STANDARD)
+    }
+
+    /// Compute the solar position with the selected refraction cutoff
+    /// using [observed or estimated ΔT](crate::delta_t).
+    ///
+    /// # Errors
+    /// Returns [`SpaTimeError`] for an unsupported UTC date or invalid ΔT.
+    pub fn compute_with_horizon(
+        datetime: &SpaDateTime,
+        observer: Observer,
+        horizon: Horizon,
+    ) -> Result<Self, SpaTimeError> {
+        let delta_t = crate::delta_t::spa_delta_t(datetime.utc());
+        Self::compute_with_delta_t_and_horizon(datetime, delta_t, observer, horizon)
+    }
+
+    /// Like [`Self::compute_with_horizon`] with explicit ΔT in seconds.
+    ///
+    /// # Errors
+    /// Returns [`SpaTimeError`] for an unsupported UTC date or invalid ΔT.
+    pub fn compute_with_delta_t_and_horizon(
+        datetime: &SpaDateTime,
+        delta_t: f64,
+        observer: Observer,
+        horizon: Horizon,
     ) -> Result<Self, SpaTimeError> {
         let utc = datetime.utc();
         validate_spa_time(utc, delta_t)?;
@@ -444,7 +470,7 @@ impl SolarPosition {
         );
         let e0 = projection.elevation();
         let delta_e =
-            horizontal::atmospheric_refraction(e0, observer.pressure(), observer.temperature());
+            horizon.atmospheric_refraction(e0, observer.pressure(), observer.temperature());
         let e_corrected = horizontal::topocentric_elevation_corrected(e0, delta_e);
         let zenith = horizontal::topocentric_zenith_angle(e0, delta_e);
 
@@ -719,6 +745,25 @@ mod tests {
             let sun = SolarPosition::compute_with_delta_t(&time, 67.0, observer).unwrap();
             assert!((sun.topocentric_zenith - zenith).abs() < 1e-9_f64);
         }
+    }
+
+    #[test]
+    fn horizon_changes_the_correction_only_near_the_limb() {
+        let time = SpaDateTime::new(utc(2026, 3, 20, 12, 0, 0));
+        let site = Observer::try_with_reference_atmosphere(0.0, 92.69, 0.0).unwrap();
+        let zero = crate::Horizon::from_refraction(0.0).unwrap();
+        let standard = SolarPosition::compute(&time, site).unwrap();
+        let custom = SolarPosition::compute_with_horizon(&time, site, zero).unwrap();
+        assert!(standard.atmospheric_refraction > 0.0_f64);
+        assert_same_bits(custom.atmospheric_refraction, 0.0);
+        assert_same_bits(
+            custom.topocentric_elevation_corrected,
+            standard.topocentric_elevation_unrefracted,
+        );
+        assert_same_bits(custom.topocentric_azimuth, standard.topocentric_azimuth);
+        let explicit =
+            SolarPosition::compute_with_delta_t_and_horizon(&time, 67.0, site, zero).unwrap();
+        assert_same_bits(explicit.atmospheric_refraction, 0.0);
     }
 
     #[test]

@@ -29,7 +29,7 @@ We checked daily events on **more than 2.9 million dates** in each implementatio
 Add `helioxide` and `jiff` to your dependencies. The example uses the site and instant from appendix A.5 in Golden, Colorado.
 
 ```rust
-use helioxide::{Observer, SolarDay, SolarPosition, SpaDateTime, Surface};
+use helioxide::{Horizon, Observer, SolarDay, SolarPosition, SpaDateTime, Surface};
 use jiff::{civil::date, tz::TimeZone};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -49,6 +49,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let day = SolarDay::compute_with_delta_t(&time, 67.0, site)?;
     assert!(day.sunrise.unwrap() < day.transit);
     assert!(day.transit < day.sunset.unwrap());
+
+    // A different horizon changes sunrise and sunset while preserving solar noon.
+    let horizon = Horizon::from_refraction(0.7).ok_or("invalid refraction")?;
+    let adjusted = SolarDay::compute_with_delta_t_and_horizon(&time, 67.0, site, horizon)?;
+    assert_eq!(adjusted.transit, day.transit);
     Ok(())
 }
 ```
@@ -60,6 +65,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `SolarPosition::compute` and `SolarDay::compute` interpolate observed ΔT (TT minus UT1) and use the Espenak-Meeus polynomials outside the observation window. For these calculations the decimal year counts actual days in the SPA calendar, including Julian leap days and the 355 days of 1582. The standalone `delta_t` functions use Jiff’s Gregorian dates. Use `compute_with_delta_t` for an explicit value. `SpaDateTime::try_new` accepts a DUT1 correction (UT1 minus UTC) in seconds. It defaults to zero in `SpaDateTime::new`.
 
 `SolarDay` selects the transit for the input's local date. When the local date contains no transit it returns `SpaTimeError::EventOutOfRange`. It refines the horizon crossings from appendix A.2 on their actual dates, which can fall on adjacent days. For the example above, the wrapped time in table A5.1 is 00:20:19 UTC. The sunset after the selected transit occurs on October 18 at 00:18:52 UTC. Sunrise and sunset can each be absent near the poles. The calendar switches from Julian on October 4, 1582 to Gregorian on October 15, 1582.
+
+### Horizon refraction
+
+The standard setting is 0.5667°. Prepare a `Horizon` once and pass it to both `SolarPosition::compute_with_horizon(&time, site, horizon)` and `SolarDay::compute_with_horizon(&time, site, horizon)`. Both types also accept explicit ΔT through `compute_with_delta_t_and_horizon`. The Alicante example accepts `cargo run --release -- --horizon-refraction 0.7`.
+
+The supported range is −1° to +1°. Sunrise and sunset occur when the solar centre reaches −(0.26667° + refraction). Increasing refraction brings sunrise forward and delays sunset. Solar noon stays fixed. The same threshold determines when equation 42 applies. Zero refraction at the horizon retains the Sun’s radius. Set pressure to zero to disable the instantaneous correction.
 
 ## Migrating from 0.7
 

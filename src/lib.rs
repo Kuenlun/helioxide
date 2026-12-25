@@ -30,6 +30,7 @@ mod wide;
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod test_fixtures;
 
+pub use horizontal::Horizon;
 pub use solar_time::SolarDay;
 pub use spa::{Observer, ObserverError, SolarPosition, Surface, SurfaceError};
 pub use time::{SpaDateTime, SpaTimeError};
