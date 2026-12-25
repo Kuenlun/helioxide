@@ -78,9 +78,7 @@ fn nrel_table_a5_and_the_following_sunset()
         (day.sunset.unwrap(), 18, 1131.74_f64),
     ] {
         assert_eq!(event.local.date.day, date);
-        let actual = f64::from(event.local.seconds_in_day().unwrap())
-            .add(f64::from(event.local.nanosecond).mul_add(1e-9, 0.0));
-        assert!(actual.sub(seconds).abs() < 0.05);
+        assert!(seconds_in_day(event).sub(seconds).abs() < 0.05);
     }
 }
 
@@ -385,6 +383,84 @@ fn seasonal_crossings_belong_to_only_one_solar_rotation()
         let neighbor = SpaDateTime::new(utc(year, 3, adjacent, 12)).ok().unwrap();
         let other = SolarDay::compute_with_delta_t(neighbor, 69.1, site).ok().unwrap();
         assert!(other.sunrise.is_none() && other.sunset.is_none());
+    }
+}
+
+fn seconds_in_day(event: ZonedDateTime) -> f64
+    panics_only_if { ⊤ }
+{
+    f64::from(event.local.seconds_in_day().unwrap())
+        .add(f64::from(event.local.nanosecond).mul_add(1e-9, 0.0))
+}
+
+#[test]
+fn crossings_next_to_the_lower_transit_use_the_direct_ephemeris()
+    panics_only_if { ⊤ }
+{
+    // The roots are about 22 µs inside the rotation. The quadratic puts
+    // them outside it. Times are from a 224-bit evaluation of the series.
+    for (month, day, latitude, delta_t, rising, seconds) in [
+        (3, 18, 89.80245082476324_f64, 86400.0_f64, true, 708.760228_f64),
+        (9, 25, 89.939989392937, -86400.0, false, 85674.272936),
+    ] {
+        let time = SpaDateTime::new(utc(2026, month, day, 12)).ok().unwrap();
+        let site = Observer::try_at_sea_level_isa(latitude, 0.0).ok().unwrap();
+        let events = SolarDay::compute_with_delta_t(time, delta_t, site).ok().unwrap();
+        assert_eq!(events.sunrise.is_some(), rising);
+        assert_eq!(events.sunset.is_some(), !rising);
+        let event = events.sunrise.or(events.sunset).unwrap();
+        assert_eq!(event.local.date.day, day);
+        assert!(seconds_in_day(event).sub(seconds).abs() < 2e-6);
+    }
+}
+
+#[test]
+fn a_grazing_maximum_preserves_subsecond_daylight()
+    panics_only_if { ⊤ }
+{
+    // Reference roots in seconds past UTC midnight, evaluated at 224 bits.
+    for (month, day, latitude, longitude, rise, set) in [
+        (3, 18, 89.88482195752088_f64, 120.0_f64, 22819.751_f64, 22855.985_f64),
+        (12, 1, 68.95292690684416, -90.0, 64128.058, 64128.948),
+    ] {
+        let time = SpaDateTime::new(utc(2026, month, day, 12)).ok().unwrap();
+        let site = Observer::try_at_sea_level_isa(latitude, longitude).ok().unwrap();
+        let events = SolarDay::compute_with_delta_t(time, 69.1, site).ok().unwrap();
+        for (event, seconds) in [(events.sunrise.unwrap(), rise), (events.sunset.unwrap(), set)] {
+            assert_eq!(event.local.date.day, day);
+            assert!(seconds_in_day(event).sub(seconds).abs() < 0.001);
+        }
+        let north = Observer::try_at_sea_level_isa(latitude.add(1e-6), longitude).ok().unwrap();
+        let night = SolarDay::compute_with_delta_t(time, 69.1, north).ok().unwrap();
+        assert!(night.sunrise.is_none() && night.sunset.is_none());
+    }
+}
+
+#[test]
+fn clustered_crossings_select_the_pair_around_the_peak()
+    panics_only_if { ⊤ }
+{
+    // The first two cases have three roots in just over a minute. The
+    // other turning points lie outside the close sample window.
+    // Reference roots are rounded to the nearest second from 224 bits.
+    for (month, day, latitude, longitude, rise, set) in [
+        (3, 18, 89.937042461343_f64, 89.09018973840458_f64, 43866.0_f64, 43900.0_f64),
+        (9, 25, 89.93806485195336, 35.758398316833635, 12526.0, 12558.0),
+        (3, 18, 89.93700410695209, 89.09018962600977, 43068.0, 43900.0),
+        (3, 18, 89.93695, 89.09018973840458, 42609.0, 43900.0),
+    ] {
+        let time = SpaDateTime::new(utc(2026, month, day, 12)).ok().unwrap();
+        let site = Observer::try_at_sea_level_isa(latitude, longitude).ok().unwrap();
+        let events = SolarDay::compute_with_delta_t(time, 69.1, site).ok().unwrap();
+        for (event, seconds) in [(events.sunrise.unwrap(), rise), (events.sunset.unwrap(), set)] {
+            assert_eq!(event.local.date.day, day);
+            assert!(seconds_in_day(event).sub(seconds).abs() < 1.0);
+        }
+        // Farther east, only the seasonal crossing remains.
+        let east = Observer::try_at_sea_level_isa(latitude, longitude.add(0.01)).ok().unwrap();
+        let single = SolarDay::compute_with_delta_t(time, 69.1, east).ok().unwrap();
+        assert_eq!(single.sunrise.is_some(), month == 3);
+        assert_eq!(single.sunset.is_some(), month == 9);
     }
 }
 

@@ -318,7 +318,7 @@ impl SolarDay {
 
         let sun_transit_altitude = sun_altitude_at_event(
             latitude,
-            transit_event.interpolated_declination,
+            transit_event.declination,
             transit_event.local_hour_angle,
         );
 
@@ -402,19 +402,21 @@ const TRANSIT_REFINEMENT_STEPS: usize = 4;
 const NOON_MARGIN_DAYS: f64 = 8.0 / FULL_REVOLUTION_DEGREES;
 const SEARCH_RADIUS: f64 = 0.75;
 const SPA_UNCERTAINTY_DEGREES: f64 = 0.0003;
-const GOLDEN_SECTION_RATIO: f64 = 0.618_033_988_749_894_9;
+/// Three minutes keeps the daily curvature visible above rounding near the pole.
+const TURN_SPACING_DAYS: f64 = 180.0 / SECONDS_PER_DAY;
 
 #[derive(Debug, Clone, Copy)]
 struct RefinedEvent {
     fraction_of_day: f64,
     local_hour_angle: f64,
-    interpolated_declination: f64,
+    declination: f64,
 }
 
 #[derive(Clone, Copy)]
 struct HorizonPoint {
     fraction: f64,
     above: bool,
+    direct: bool,
 }
 
 struct EventModel {
@@ -466,16 +468,19 @@ impl EventModel {
         }
     }
 
-    fn hour_angle(&self, fraction: f64) -> f64 {
+    fn local_sidereal(&self, fraction: f64) -> f64 {
         self.rotation.mul_add(fraction, self.sidereal) + self.longitude
-            - self.mean_alpha.value(fraction - self.center)
+    }
+
+    fn hour_angle(&self, fraction: f64) -> f64 {
+        self.local_sidereal(fraction) - self.mean_alpha.value(fraction - self.center)
     }
 
     fn coordinates_at(&self, fraction: f64) -> RefinedEvent {
         RefinedEvent {
             fraction_of_day: fraction,
             local_hour_angle: signed_hour_angle(self.hour_angle(fraction)),
-            interpolated_declination: self.delta.value(fraction - self.center),
+            declination: self.delta.value(fraction - self.center),
         }
     }
 
@@ -496,7 +501,7 @@ impl EventModel {
         let (sin_hour, cos_hour) = self.hour_angle(fraction).to_radians().sin_cos();
         let declination_rate = self.delta.rate(offset).to_radians();
         let hour_rate = (self.rotation - self.mean_alpha.rate(offset)).to_radians();
-        let altitude_sine = (cos_phi * cos_delta).mul_add(cos_hour, sin_phi * sin_delta);
+        let altitude_sine = self.projected_sine((sin_delta, cos_delta), cos_hour);
         let rate = (cos_phi * cos_delta * sin_hour).mul_add(
             -hour_rate,
             declination_rate * (cos_phi * sin_delta).mul_add(-cos_hour, sin_phi * cos_delta),
@@ -516,10 +521,39 @@ impl EventModel {
         self.coordinates_at(self.meridian(self.center, 0.0))
     }
 
-    fn point(&self, fraction: f64) -> HorizonPoint {
+    fn direct_coordinates(&self, start: JulianDate, fraction: f64) -> RefinedEvent {
+        let (alpha, declination) = event_coordinates(start, fraction);
+        RefinedEvent {
+            fraction_of_day: fraction,
+            local_hour_angle: signed_hour_angle(self.local_sidereal(fraction) - alpha),
+            declination,
+        }
+    }
+
+    fn direct_altitude_sine(&self, start: JulianDate, fraction: f64) -> f64 {
+        let event = self.direct_coordinates(start, fraction);
+        self.projected_sine(
+            event.declination.to_radians().sin_cos(),
+            event.local_hour_angle.to_radians().cos(),
+        )
+    }
+
+    fn projected_sine(&self, (sin_delta, cos_delta): (f64, f64), cos_hour: f64) -> f64 {
+        let (sin_phi, cos_phi) = self.latitude_sin_cos;
+        (cos_phi * cos_delta).mul_add(cos_hour, sin_phi * sin_delta)
+    }
+
+    fn point(&self, start: JulianDate, fraction: f64) -> HorizonPoint {
+        let mut height = self.altitude_sine_at(fraction);
+        // Sine changes by at most the angular displacement in radians.
+        let direct = (height - self.horizon_sine).abs() <= SPA_UNCERTAINTY_DEGREES.to_radians();
+        if direct {
+            height = self.direct_altitude_sine(start, fraction);
+        }
         HorizonPoint {
             fraction,
-            above: self.altitude_sine_at(fraction) > self.horizon_sine,
+            above: height > self.horizon_sine,
+            direct,
         }
     }
 
@@ -537,6 +571,7 @@ impl EventModel {
             return HorizonPoint {
                 fraction,
                 above: height > SUN_ELEVATION_AT_HORIZON_DEGREES,
+                direct: false,
             };
         }
 
@@ -561,6 +596,7 @@ impl EventModel {
         HorizonPoint {
             fraction: shift + (phase - ut.phase) + offset,
             above: (latitude + delta).abs() - 90.0_f64 > SUN_ELEVATION_AT_HORIZON_DEGREES,
+            direct: true,
         }
     }
 
@@ -579,10 +615,12 @@ impl EventModel {
             0.5_f64 * SEARCH_RADIUS * SEARCH_RADIUS,
             self.delta.rate(offset).abs() * SEARCH_RADIUS,
         );
-        let meridian = 90.0_f64 - (latitude - noon.interpolated_declination).abs();
-        let opposite = (latitude + noon.interpolated_declination).abs() - 90.0_f64;
+        let meridian = 90.0_f64 - (latitude - noon.declination).abs();
+        let opposite = (latitude + noon.declination).abs() - 90.0_f64;
         let horizon = SUN_ELEVATION_AT_HORIZON_DEGREES;
-        if meridian + drift < horizon || opposite - drift > horizon {
+        if meridian + drift < horizon - SPA_UNCERTAINTY_DEGREES
+            || opposite - drift > horizon + SPA_UNCERTAINTY_DEGREES
+        {
             return (None, None);
         }
 
@@ -607,54 +645,127 @@ impl EventModel {
             );
         }
 
+        let start = ut.add_seconds(delta_t);
         let lower = self.lower_transit(ut, delta_t, latitude, lower);
         let upper = self.lower_transit(ut, delta_t, latitude, upper);
 
         // Close to a pole the seasonal motion can dominate the daily rotation.
-        let morning_rate = self.altitude_rate_at(transit - 0.25_f64);
-        let evening_rate = self.altitude_rate_at(transit + 0.25_f64);
-        if morning_rate * evening_rate > 0.0_f64 {
-            return if morning_rate > 0.0_f64 {
-                (self.crossing(lower, upper, true), None)
+        let morning = transit - 0.25_f64;
+        let evening = transit + 0.25_f64;
+        let early = self.altitude_sine_and_rate_at(morning);
+        let late = self.altitude_sine_and_rate_at(evening);
+        let (before, center, after) =
+            if let Some((minimum, maximum)) = self.close_turns(start, morning, early, false) {
+                (minimum, maximum, upper)
+            } else if let Some((maximum, minimum)) = self.close_turns(start, evening, late, true) {
+                (lower, maximum, minimum)
+            } else if early.1 * late.1 > 0.0_f64 {
+                return if early.1 > 0.0_f64 {
+                    (self.crossing(start, lower, upper, true), None)
+                } else {
+                    (None, self.crossing(start, lower, upper, false))
+                };
             } else {
-                (None, self.crossing(lower, upper, false))
+                (
+                    self.minimum(start, lower, morning),
+                    self.bracket(start, morning, evening, true),
+                    self.minimum(start, upper, evening),
+                )
             };
-        }
 
-        // Near a grazing horizon, actual extrema drift away from meridian
-        // crossings. Find them before bracketing either event independently.
-        let minimum_before = self.extremum(transit - SEARCH_RADIUS, transit - 0.25_f64, false);
-        let maximum = self.extremum(transit - 0.25_f64, transit + 0.25_f64, true);
-        let minimum_after = self.extremum(transit + 0.25_f64, transit + SEARCH_RADIUS, false);
-        // Clip each search at its lower transit. Seasonal drift can put two
-        // crossings on one side, with the primary one next to the daily maximum.
-        let before = if minimum_before > lower.fraction {
-            self.point(minimum_before)
-        } else {
-            lower
-        };
-        let center = self.point(maximum);
-        let after = if minimum_after < upper.fraction {
-            self.point(minimum_after)
-        } else {
-            upper
-        };
+        // Seasonal drift can put two crossings on the same side of transit.
+        // Prefer those adjacent to the maximum, including on three-event days.
         (
-            self.crossing(before, center, true)
-                .or_else(|| self.crossing(after, upper, true)),
-            self.crossing(center, after, false)
-                .or_else(|| self.crossing(lower, before, false)),
+            self.crossing(start, before, center, true)
+                .or_else(|| self.crossing(start, after, upper, true)),
+            self.crossing(start, center, after, false)
+                .or_else(|| self.crossing(start, lower, before, false)),
         )
+    }
+
+    fn minimum(&self, start: JulianDate, boundary: HorizonPoint, quarter: f64) -> HorizonPoint {
+        // Search inward only while the altitude is decreasing.
+        let edge = boundary.fraction;
+        if !boundary.above || self.altitude_rate_at(edge) * (quarter - edge) >= 0.0_f64 {
+            boundary
+        } else {
+            self.bracket(start, edge.min(quarter), edge.max(quarter), false)
+        }
+    }
+
+    // When the seasonal and rotational rates cancel, the maximum and minimum
+    // can be seconds apart. A cubic through four direct samples separates
+    // the two turning points. Only the ephemeris decides their horizon sides.
+    fn close_turns(
+        &self,
+        start: JulianDate,
+        quarter: f64,
+        (height, rate): (f64, f64),
+        maximum_first: bool,
+    ) -> Option<(HorizonPoint, HorizonPoint)> {
+        let margin = SPA_UNCERTAINTY_DEGREES.to_radians();
+        if (height - self.horizon_sine).abs() > margin || rate.abs() > margin {
+            return None;
+        }
+        let sample =
+            |x: f64| self.direct_altitude_sine(start, x.mul_add(TURN_SPACING_DAYS, quarter));
+        let (a, b, c, d) = (
+            sample(-2.0_f64),
+            sample(-1.0_f64),
+            sample(1.0_f64),
+            sample(2.0_f64),
+        );
+        // At offsets -2, -1, 1, 2 the cubic's derivative, scaled by 12, is
+        // quadratic * x² - 2 * middle * x + constant.
+        let inner = c - b;
+        let outer = d - a;
+        let quadratic = 3.0_f64 * inner.mul_add(-2.0, outer);
+        let middle = 2.0_f64 * ((b - a) - (d - c));
+        let constant = inner.mul_add(8.0, -outer);
+        let gap = middle
+            .mul_add(middle, -quadratic * constant)
+            .max(0.0)
+            .sqrt();
+        // Keep both probes inside the samples. This also excludes a zero divisor.
+        if middle.abs() + gap >= 2.0_f64 * quadratic.abs() {
+            return None;
+        }
+        let probe = |offset: f64| {
+            let fraction = offset.mul_add(TURN_SPACING_DAYS, quarter);
+            HorizonPoint {
+                fraction,
+                above: self.direct_altitude_sine(start, fraction) > self.horizon_sine,
+                direct: true,
+            }
+        };
+        let center = middle / quadratic;
+        let radius = gap / quadratic.abs();
+        let first = probe(center - radius);
+        let last = if first.above == maximum_first {
+            probe(center + radius)
+        } else {
+            first
+        };
+        Some((first, last))
     }
 
     fn crossing(
         &self,
+        start: JulianDate,
         lower: HorizonPoint,
         upper: HorizonPoint,
         rising: bool,
     ) -> Option<RefinedEvent> {
         if lower.above == rising || upper.above != rising {
             return None;
+        }
+        // A direct endpoint can bracket a root that the quadratic misses.
+        // Keep the entire search on the ephemeris that established the sign.
+        if lower.direct || upper.direct {
+            let time = Self::bisect(lower.fraction, upper.fraction, rising, |t| {
+                self.direct_altitude_sine(start, t) < self.horizon_sine
+            });
+            return Some(self.direct_coordinates(start, time));
         }
         let middle = f64::midpoint(lower.fraction, upper.fraction);
         Some(self.refine_crossing(lower.fraction, upper.fraction, middle, rising))
@@ -690,38 +801,55 @@ impl EventModel {
                 f64::midpoint(lower, upper)
             };
         }
+        self.coordinates_at(Self::bisect(lower, upper, rising, |t| {
+            self.altitude_sine_at(t) < self.horizon_sine
+        }))
+    }
+
+    fn bisect(mut lower: f64, mut upper: f64, rising: bool, below: impl Fn(f64) -> bool) -> f64 {
         for _ in 0..EVENT_REFINEMENT_STEPS {
             let middle = f64::midpoint(lower, upper);
-            if (self.altitude_sine_at(middle) < self.horizon_sine) == rising {
+            if below(middle) == rising {
                 lower = middle;
             } else {
                 upper = middle;
             }
         }
-        self.coordinates_at(f64::midpoint(lower, upper))
+        f64::midpoint(lower, upper)
     }
 
-    fn extremum(&self, mut lower: f64, mut upper: f64, maximum: bool) -> f64 {
-        let mut left = GOLDEN_SECTION_RATIO.mul_add(-(upper - lower), upper);
-        let mut right = GOLDEN_SECTION_RATIO.mul_add(upper - lower, lower);
-        let mut left_height = self.altitude_sine_at(left);
-        let mut right_height = self.altitude_sine_at(right);
+    // Bisect the change of slope. Once a point safely brackets a crossing,
+    // the precise location of the extremum no longer matters.
+    fn bracket(
+        &self,
+        start: JulianDate,
+        mut lower: f64,
+        mut upper: f64,
+        maximum: bool,
+    ) -> HorizonPoint {
+        let margin = SPA_UNCERTAINTY_DEGREES.to_radians();
         for _ in 0..EVENT_REFINEMENT_STEPS {
-            if (left_height < right_height) == maximum {
-                lower = left;
-                left = right;
-                left_height = right_height;
-                right = GOLDEN_SECTION_RATIO.mul_add(upper - lower, lower);
-                right_height = self.altitude_sine_at(right);
+            let fraction = f64::midpoint(lower, upper);
+            let (height, rate) = self.altitude_sine_and_rate_at(fraction);
+            let clearance = if maximum {
+                height - self.horizon_sine
             } else {
-                upper = right;
-                right = left;
-                right_height = left_height;
-                left = GOLDEN_SECTION_RATIO.mul_add(-(upper - lower), upper);
-                left_height = self.altitude_sine_at(left);
+                self.horizon_sine - height
+            };
+            if clearance > margin {
+                return HorizonPoint {
+                    fraction,
+                    above: maximum,
+                    direct: false,
+                };
+            }
+            if (rate > 0.0_f64) == maximum {
+                lower = fraction;
+            } else {
+                upper = fraction;
             }
         }
-        f64::midpoint(lower, upper)
+        self.point(start, f64::midpoint(lower, upper))
     }
 }
 
@@ -1420,7 +1548,7 @@ mod tests {
         let event = RefinedEvent {
             fraction_of_day: 0.5,
             local_hour_angle: 0.0,
-            interpolated_declination: 0.0,
+            declination: 0.0,
         };
         let invalid = RefinedEvent {
             fraction_of_day: f64::NAN,
@@ -1494,6 +1622,135 @@ mod tests {
             let neighbor = SpaDateTime::new(utc(year, 3, adjacent, 12, 0, 0));
             let other = SolarDay::compute_with_delta_t(&neighbor, 69.1, site).unwrap();
             assert!(other.sunrise.is_none() && other.sunset.is_none());
+        }
+    }
+
+    #[test]
+    fn crossings_next_to_the_lower_transit_use_the_direct_ephemeris() {
+        // The roots are about 22 µs inside the rotation. The quadratic puts
+        // them outside it. Times are from a 224-bit evaluation of the series.
+        for (month, day, latitude, delta_t, rising, micros) in [
+            (
+                3,
+                18,
+                89.802_450_824_763_24_f64,
+                86_400.0_f64,
+                true,
+                708_760_228_i64,
+            ),
+            (
+                9,
+                25,
+                89.939_989_392_937_f64,
+                -86_400.0_f64,
+                false,
+                85_674_272_936_i64,
+            ),
+        ] {
+            let time = SpaDateTime::new(utc(2026, month, day, 12, 0, 0));
+            let site = Observer::try_at_sea_level_isa(latitude, 0.0).unwrap();
+            let events = SolarDay::compute_with_delta_t(&time, delta_t, site).unwrap();
+            assert_eq!(events.sunrise.is_some(), rising);
+            assert_eq!(events.sunset.is_some(), !rising);
+            let event = events.sunrise.or(events.sunset).unwrap();
+            let expected = utc(2026, month, day, 0, 0, 0) + SignedDuration::from_micros(micros);
+            assert!(event.duration_since(&expected).abs() < SignedDuration::from_micros(2));
+        }
+    }
+
+    #[test]
+    fn a_grazing_maximum_preserves_subsecond_daylight() {
+        // Reference roots in milliseconds past UTC midnight, evaluated at 224 bits.
+        for (month, day, latitude, longitude, rise, set) in [
+            (
+                3,
+                18,
+                89.884_821_957_520_88_f64,
+                120.0_f64,
+                22_819_751_i64,
+                22_855_985_i64,
+            ),
+            (
+                12,
+                1,
+                68.952_926_906_844_16_f64,
+                -90.0_f64,
+                64_128_058_i64,
+                64_128_948_i64,
+            ),
+        ] {
+            let time = SpaDateTime::new(utc(2026, month, day, 12, 0, 0));
+            let compute = |latitude| {
+                let site = Observer::try_at_sea_level_isa(latitude, longitude).unwrap();
+                SolarDay::compute_with_delta_t(&time, 69.1, site).unwrap()
+            };
+            let events = compute(latitude);
+            for (event, millis) in [
+                (events.sunrise.unwrap(), rise),
+                (events.sunset.unwrap(), set),
+            ] {
+                let expected = utc(2026, month, day, 0, 0, 0) + SignedDuration::from_millis(millis);
+                assert!(event.duration_since(&expected).abs() < SignedDuration::from_millis(1));
+            }
+            let night = compute(latitude + 1e-6_f64);
+            assert!(night.sunrise.is_none() && night.sunset.is_none());
+        }
+    }
+
+    #[test]
+    fn clustered_crossings_select_the_pair_around_the_peak() {
+        // The first two cases have three roots in just over a minute. The
+        // other turning points lie outside the close sample window.
+        // Reference roots are rounded to the nearest second from 224 bits.
+        for (month, day, latitude, longitude, rise, set) in [
+            (
+                3,
+                18,
+                89.937_042_461_343_f64,
+                89.090_189_738_404_58_f64,
+                43_866_i64,
+                43_900_i64,
+            ),
+            (
+                9,
+                25,
+                89.938_064_851_953_36_f64,
+                35.758_398_316_833_635_f64,
+                12_526_i64,
+                12_558_i64,
+            ),
+            (
+                3,
+                18,
+                89.937_004_106_952_09_f64,
+                89.090_189_626_009_77_f64,
+                43_068_i64,
+                43_900_i64,
+            ),
+            (
+                3,
+                18,
+                89.936_95_f64,
+                89.090_189_738_404_58_f64,
+                42_609_i64,
+                43_900_i64,
+            ),
+        ] {
+            let time = SpaDateTime::new(utc(2026, month, day, 12, 0, 0));
+            let site = Observer::try_at_sea_level_isa(latitude, longitude).unwrap();
+            let events = SolarDay::compute_with_delta_t(&time, 69.1, site).unwrap();
+            for (event, seconds) in [
+                (events.sunrise.unwrap(), rise),
+                (events.sunset.unwrap(), set),
+            ] {
+                let expected = utc(2026, month, day, 0, 0, 0) + SignedDuration::from_secs(seconds);
+                assert!(event.duration_since(&expected).abs() < SignedDuration::from_secs(1));
+            }
+            // Farther east, only the seasonal crossing remains.
+            let east = Observer::try_at_sea_level_isa(latitude, longitude + 0.01_f64).unwrap();
+            let single = SolarDay::compute_with_delta_t(&time, 69.1, east).unwrap();
+            assert_eq!(single.sunrise.is_some(), month == 3);
+            assert_eq!(single.sunset.is_some(), month == 9);
         }
     }
 
