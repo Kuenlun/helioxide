@@ -56,6 +56,8 @@ The contracts apply under Rattle's [trust assumptions](https://github.com/anthro
 
 Run `./rattle/helioxide bench` and `cargo bench --locked --bench spa` on the same idle CPU. Both take the median of nine samples over 4,096 prebuilt UTC cases with ΔT fixed at 67 seconds. `SPA_ZA` calculates the full position. `SPA_ALL` adds surface incidence and the civil day's events. `./rattle/helioxide csv` exports the inputs and results. Event times are seconds relative to the input's UTC midnight and retain day offsets.
 
+With the repository's Rust toolchain installed, run `./rattle/helioxide csv | cargo bench --locked --bench spa -- --check-rattle` to compare every exported field outside the timed loops. The [comparison](../benches/parity/mod.rs) requires identical inputs and checks the results with absolute tolerances for this data set. CI runs it after the standalone Rattle package has been built and verified.
+
 Run `./rattle/helioxide sweep` to reevaluate the position at each returned event. Both passes use UTC and check the local date, horizon altitude, transit hour angle and equation of time.
 
 - Every supported date gets one latitude between -60° and 60° at longitude zero with automatic ΔT and zero DUT1. Both crossings must occur in order on opposite sides of the transit.
