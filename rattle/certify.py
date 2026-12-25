@@ -77,13 +77,13 @@ def reviewed(contents, digest):
 
 
 reviewed(lib + earth + nutation + wide, "93b7c23459b30d30922980e9b6d59af9d3717d1be62ae6ece3e60083507cc7df")
-reviewed(events + grazing, "a185ffd4c37dcb612f05ddd821d371a9e027935a9f5131bb047a68026e5e7067")
+reviewed(events + grazing, "2138b29bf9868291e01ead8a60a7482bae10a055783c0fa06ac1cf14f74bef0a")
 reviewed(calendar, "4603148b50885628e4e13f3197d84dc62a48197fc18269b1851ccdaff731e69c")
 reviewed(delta_t, "04f6e31d8ef4e1597a3337959c2e0c9776afe333d9dade87df111cd8e57566a4")
 reviewed(sky, "da1b769212ef0c00ccc639613fbff1555cf2330c1b99f26894e0cb8e140da917")
-reviewed(position, "b878fa44ccd8ba5e7e4abc3df0e85d91b86c69813234815f060b0e2502667b63")
+reviewed(position, "3c43d9aee62de886b8a438335f722016d131dbf6ee36093276f3e77c639e4c02")
 reviewed(clock, "f5b1094de669e790a5044b1461453a66885eae5f795f47560bd0a7506cb3cac2")
-reviewed(site, "465346dc1334a9f3166e3d0ee7e4fdb7267fbb8c6e88f08e30076d482d4f1a5c")
+reviewed(site, "759c6bff28fa6f541bf0e1baadb0f73db112896107cde8f95d149f97b5cf9bb6")
 reviewed(types, "0cd9adca9c469aaf20f63285e00b66ee15852e8766ed0070d258cb180dc80e55")
 
 
@@ -154,7 +154,9 @@ def decimal(contents, name):
 
 
 def literals(contents, function):
-    body = re.search(rf"\bfn {function}\(.*?\{{(.*?)\n\}}", contents, re.S)[1]
+    # After contract clauses the opening brace aligns with the declaration.
+    signature = rf"^([ \t]*)(?:pub )?fn {function}\(.*?\) -> f64"
+    body = re.search(signature + r"(?: |.*?^\1)\{\n(.*?)^\1\}", contents, re.M | re.S)[2]
     return list(map(Q, re.findall(r"-?\d+\.\d+", body)))
 
 
@@ -629,6 +631,23 @@ def compensated_cosine_error():
 PAIR_COSINE = compensated_cosine_error()
 
 
+# The exact decimal standard and every binary64 refraction supplied by a caller.
+STANDARD_CUT = decimal(site, "SUN_ELEVATION_AT_HORIZON_DEGREES")
+SOLAR_RADIUS = decimal(site, "SOLAR_RADIUS_DEGREES")
+STANDARD_REFRACTION = decimal(site, "STANDARD_REFRACTION_DEGREES")
+MAX_REFRACTION = Q(integer(site, "MAX_ABS_REFRACTION"))
+assert -STANDARD_CUT == SOLAR_RADIUS + STANDARD_REFRACTION
+# The neighbors bracket the standard strictly. Only the explicit default
+# can reach the printed-decimal branch of the local crossing solver.
+standard = binary(STANDARD_REFRACTION)
+step = spacing(standard)
+assert Q(1, 2) < standard - step < standard + step < 1
+assert binary(binary(SOLAR_RADIUS) + (standard - step)) < -binary(STANDARD_CUT)
+assert binary(binary(SOLAR_RADIUS) + (standard + step)) > -binary(STANDARD_CUT)
+CUTOFF = literal(SOLAR_RADIUS) + Bound(MAX_REFRACTION)
+assert literal(STANDARD_CUT).size <= CUTOFF.size and literal(STANDARD_CUT).error <= CUTOFF.error
+
+
 def grazing_samples():
     """Use exact binary64 day anchors, coordinates, center and supplied ΔT."""
     def trig(angle):
@@ -702,7 +721,9 @@ def grazing_samples():
     rotation = rotation + phase * Pair(TURN) + jc * jc * correction
     sky_angle = trig((rotation + Pair(180) + longitude * tilt) * rad)
     phi = trig(Pair(90) * rad)
-    horizon = printed(decimal(site, "SUN_ELEVATION_AT_HORIZON_DEGREES"), constant(grazing, "HORIZON_SCALE"))
+    standard = printed(STANDARD_CUT, constant(grazing, "HORIZON_SCALE"))
+    # The local solver targets the exact standard or the selected binary64 elevation.
+    horizon = Pair(CUTOFF.peak, standard.error)
     x = solar * latitude
     y = x * tilt + latitude * tilt * Pair(1)
     z = x * tilt + latitude * tilt
@@ -821,13 +842,12 @@ check("azimuth (circular deg)", north_azimuth.error, "6.1e-7")
 
 FLOOR = Q(integer(types, "TEMPERATURE_FLOOR"))
 TEMPERATURE_GAIN = (constant(types, "REFERENCE_TEMPERATURE_CELSIUS") - FLOOR) / spacing(-FLOOR)
-CUT = decimal(site, "SUN_ELEVATION_AT_HORIZON_DEGREES")
 
 
 def horizon_sine():
     assert all(binary(p / 180) == radians for p in PI)
-    check_trig_constant(decimal(events, "HORIZON_SINE"), binary(binary(CUT) * radians), sine=True)
-    return sin_cos(literal(CUT))[0]
+    check_trig_constant(decimal(site, "HORIZON_SINE"), binary(binary(STANDARD_CUT) * radians), sine=True)
+    return sin_cos(CUTOFF)[0]
 
 
 def refraction(altitude, gain_max):
@@ -841,13 +861,17 @@ def refraction(altitude, gain_max):
 
     # Above the cut, e + a/(e+b) increases with e. Use cotangent, which
     # remains continuous as the adjusted elevation crosses ninety degrees.
-    cut = min(CUT, binary(CUT))
+    cut = -CUTOFF.peak
     zero, a, b, amplitude, minutes = literals(site, "atmospheric_refraction")
     assert zero == 0 and minutes == 60 and a > 0
     assert cut + b > 0 and (cut + b) ** 2 > a
-    adjusted = altitude + literal(a).ratio(altitude + literal(b), cut + b)
+    # The derivative 1 - a/(e+b)^2 is in [0, 1] throughout this interval.
+    # Bound arithmetic at the rounded elevation, then charge its error once.
+    rounded = Bound(altitude.peak)
+    evaluated = rounded + literal(a).ratio(rounded + literal(b), cut + b)
+    adjusted = Bound(evaluated.size, evaluated.error + altitude.error)
     phase = adjusted * TO_RADIANS
-    margin = Q("0.027")
+    margin = Q("0.0246")
     assert (cut + a / (cut + b)) * min(PI) / 180 - phase.error > margin
     assert phase.peak < min(PI) - margin
     sine_floor = margin - margin**3 / 6
@@ -864,7 +888,7 @@ def refraction(altitude, gain_max):
 
 
 # Below the cut the correction is exactly zero, also covered by these bounds.
-check("refraction cut exclusion radius (deg)", elevation.error + literal(CUT).error, "6.1e-9")
+check("refraction cut exclusion radius (deg)", elevation.error + CUTOFF.error, "6.1e-9")
 corrected = elevation + refraction(elevation, Q(2))
 zenith = Bound(TURN / 4) + corrected
 check("corrected zenith (deg)", zenith.error, "1.4e-8")
@@ -1223,7 +1247,7 @@ def event_bounds():
         remaining = TURN * (step.error + rho(Q(2))) + (deviation + motion_ra.first) * (step.peak + rho(Q(2)))
     lower_error = max(delta.error, polar_delta.error) + motion_dec.first * remaining / slow + 4 * rho(TURN)
     guard = literal(decimal(events, "SPA_UNCERTAINTY_DEGREES"))
-    assert lower_error < guard.size - guard.error
+    assert lower_error + CUTOFF.error < guard.size - guard.error
     # Projection onto the vertical changes by at most the arc in radians.
     # At sampled extrema outside this band, interpolation preserves the sign.
     threshold = guard * TO_RADIANS
@@ -1242,7 +1266,7 @@ def event_bounds():
     rate = Bound(deviation, velocity.error).rounded() + (alpha_curve * Bound(margin) + alpha_slope)
     departure = alpha_curve * Bound(half**3) + (rate * Bound(half) + guard)
     # Include the subtractions in the meridian heights and the final additions.
-    assert gap > abs(binary(CUT)) + drift.peak + departure.peak + 4 * rho(TURN)
+    assert gap > CUTOFF.peak + drift.peak + departure.peak + 4 * rho(TURN)
 
     # The two samples twelve hours from transit bracket the crossings.
     nearby_hour, nearby_delta = angular_error(span + margin)
@@ -1258,7 +1282,7 @@ def event_bounds():
     uncertainty = nearby + tick_error + angle
     check("horizon residual for |latitude| <= 60 deg", uncertainty, "9.1e-5")
     window = Q("0.1") / day
-    sine = (abs(CUT) + uncertainty + window * (fast + motion_dec.first)) * TO_RADIANS.peak
+    sine = (CUTOFF.size + uncertainty + window * (fast + motion_dec.first)) * TO_RADIANS.peak
     # cos(phi) cos(delta) cos(H) = sin(height) - sin(phi) sin(delta).
     # Subtract its square to bound the squared coefficient of the hour rate.
     projected = (RADIUS_FLOOR / 2) ** 2 - (sine + north * sin_latitude) ** 2

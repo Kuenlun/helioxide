@@ -6,7 +6,9 @@ set -euo pipefail
 prefix=$(realpath -m -- "${HELIOXIDE_PREFIX:-$HOME/.local}")
 cd "$(dirname "$(realpath "$0")")"
 mode=${1:-check}
-if (( $# > 1 )); then
+if [[ $mode == run ]]; then
+    shift
+elif (( $# > 1 )); then
     echo "Expected a single command." >&2
     exit 2
 fi
@@ -75,6 +77,11 @@ case "$mode" in
         verified cli/sun
         verified bench/spa
         "${scope[@]}" bazel-bin/cli/sun > /dev/null
+        "${scope[@]}" bazel-bin/cli/sun --horizon-refraction 0.7 > /dev/null
+        if "${scope[@]}" bazel-bin/cli/sun --horizon-refraction NaN > /dev/null 2>&1; then
+            echo "The example accepted a non-finite horizon refraction." >&2
+            exit 1
+        fi
         "${scope[@]}" bazel-bin/bench/spa --sweep
         if [[ $mode != check ]]; then
             package_release "$dist"
@@ -92,7 +99,7 @@ case "$mode" in
         bazel build //cli:sun
         verified cli/sun
         case "$mode" in
-            run) "${scope[@]}" bazel-bin/cli/sun ;;
+            run) "${scope[@]}" bazel-bin/cli/sun "$@" ;;
             install) install -m 755 bazel-bin/cli/sun "$prefix/bin/helioxide-rattle" ;;
         esac
         ;;

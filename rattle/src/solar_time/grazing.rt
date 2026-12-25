@@ -3,7 +3,7 @@
 
 //! Local altitude curves when an extremum is indistinguishable from the horizon.
 
-use super::{HORIZON, HorizonPoint, LOCAL_REFINEMENT_STEPS, Method, midpoint};
+use super::{Horizon, HorizonPoint, LOCAL_REFINEMENT_STEPS, Method, midpoint};
 use crate::ephemeris::{ABERRATION_ARCSECONDS, ARCSECONDS_PER_DEGREE, Epoch, precise_obliquity};
 use calendar::SECONDS_PER_DAY;
 use core::ops::{Add, Div, Mul, Sub};
@@ -23,12 +23,13 @@ pub(super) struct Day {
     pub(super) delta_t: f64,
     pub(super) latitude: f64,
     pub(super) longitude: f64,
+    pub(super) horizon: Horizon,
 }
 
 impl Day {
     // Project the ecliptic vector onto the vertical. Round only after
     // subtracting the horizon, where almost all leading bits can cancel.
-    fn clearance(&self, fraction: Wide) -> f64 {
+    fn clearance(&self, fraction: Wide, horizon: Wide) -> f64 {
         let phase = Wide::of(self.epoch.ut).plus(fraction);
         let century = self.epoch.precise_century(phase, self.delta_t);
         let millennium = century.over(10.0);
@@ -50,28 +51,35 @@ impl Day {
         let z = equator.times(sin_tilt).plus(sin_lat.times(cos_tilt));
         let (sin_phi, cos_phi) = Wide::of(self.latitude).radians().sin_cos();
         let horizontal = x.times(cos_sky).plus(y.times(sin_sky));
-        let horizon = Wide::decimal(-HORIZON, HORIZON_SCALE).radians().sin_cos().0;
         cos_phi.times(horizontal).plus(sin_phi.times(z)).plus(horizon).high
     }
 
-    fn at(&self, center: f64, step: f64) -> f64 {
+    fn at(&self, center: f64, step: f64, horizon: Wide) -> f64 {
         let offset = Wide::of(step.mul(STEP_SECONDS)).over(f64::rounded_from(SECONDS_PER_DAY));
-        self.clearance(Wide::of(center).plus(offset))
+        self.clearance(Wide::of(center).plus(offset), horizon)
     }
 
     // For each pair at ±x, the mean and the divided difference are
     // cubics in x². Eight expensive samples serve every subsequent probe.
-    fn pair(&self, center: f64, x: f64) -> (f64, f64) {
-        let before = self.at(center, -x);
-        let after = self.at(center, x);
+    fn pair(&self, center: f64, x: f64, horizon: Wide) -> (f64, f64) {
+        let before = self.at(center, -x, horizon);
+        let after = self.at(center, x, horizon);
         (after.add(before).mul(0.5), after.sub(before).mul(0.5).div(x))
     }
 
     pub(super) fn curve(&self, center: f64) -> Curve {
-        let (even1, odd1) = self.pair(center, 1.0);
-        let (even2, odd2) = self.pair(center, 2.0);
-        let (even3, odd3) = self.pair(center, 3.0);
-        let (even4, odd4) = self.pair(center, RADIUS);
+        // Recover the printed standard but keep every bit of a custom cutoff.
+        let depression = -self.horizon.elevation();
+        let angle = if self.horizon.elevation() == Horizon::STANDARD.elevation() {
+            Wide::decimal(depression, HORIZON_SCALE)
+        } else {
+            Wide::of(depression)
+        };
+        let horizon = angle.radians().sin_cos().0;
+        let (even1, odd1) = self.pair(center, 1.0, horizon);
+        let (even2, odd2) = self.pair(center, 2.0, horizon);
+        let (even3, odd3) = self.pair(center, 3.0, horizon);
+        let (even4, odd4) = self.pair(center, RADIUS, horizon);
         let [c0, c2, c4, c6] = cubic(even1, even2, even3, even4);
         let [c1, c3, c5, c7] = cubic(odd1, odd2, odd3, odd4);
         Curve { center, coefficients: [c0, c1, c2, c3, c4, c5, c6, c7] }

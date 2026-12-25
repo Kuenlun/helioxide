@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
 
 use super::{
-    Date, DateTime, Finite, Observer, SolarDay, SolarPosition, SpaDateTime, SpaTimeError, Surface, TimeZone,
+    Date, DateTime, Finite, Horizon, Observer, SolarDay, SolarPosition, SpaDateTime, SpaTimeError, Surface, TimeZone,
     ZonedDateTime, ephemeris, horizontal, solar_time,
 };
 use core::ops::{Add, Div, Sub};
@@ -43,6 +43,46 @@ fn refraction_includes_the_first_representable_elevation_at_the_horizon()
         let correction = horizontal::atmospheric_refraction(angle, 1010.0, 10.0);
         assert!(correction.sub(0.6182479865292231).abs() < 1e-14);
     }
+}
+
+#[test]
+fn custom_horizons_validate_the_domain_and_include_the_cutoff()
+    panics_only_if { ⊤ }
+{
+    let outside = f64::from_bits(1.0_f64.to_bits() + 1);
+    for angle in [-outside, outside, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        assert!(Horizon::from_refraction(angle).is_none());
+    }
+    for (degrees, expected) in [(-1.0_f64, 0.73333_f64), (0.0, -0.26667), (0.5667, -0.83337), (1.0, -1.26667)] {
+        let horizon = Horizon::from_refraction(degrees).unwrap();
+        let cutoff = horizon.elevation();
+        assert_eq!(cutoff.to_bits(), expected.to_bits());
+        let bits = cutoff.to_bits();
+        let adjacent = if cutoff < 0.0 { bits.checked_add(1) } else { bits.checked_sub(1) };
+        let below = f64::from_bits(adjacent.unwrap());
+        assert_eq!(horizon.atmospheric_refraction(below, 1010.0, 10.0), 0.0);
+        assert!(horizon.atmospheric_refraction(cutoff, 1010.0, 10.0) > 0.0);
+        assert_eq!(horizon.atmospheric_refraction(cutoff, 0.0, 10.0), 0.0);
+        assert_eq!(horizon.atmospheric_refraction(5.0, 1010.0, 10.0),
+            horizontal::atmospheric_refraction(5.0, 1010.0, 10.0));
+    }
+}
+
+#[test]
+fn horizon_changes_the_correction_only_near_the_limb()
+    panics_only_if { ⊤ }
+{
+    let time = SpaDateTime::new(utc(2026, 3, 20, 12)).ok().unwrap();
+    let site = Observer::try_with_reference_atmosphere(0.0, 92.69, 0.0).ok().unwrap();
+    let zero = Horizon::from_refraction(0.0).unwrap();
+    let standard = SolarPosition::compute(time, site).ok().unwrap();
+    let custom = SolarPosition::compute_with_horizon(time, site, zero).ok().unwrap();
+    assert!(standard.atmospheric_refraction.get() > 0.0);
+    assert_eq!(custom.atmospheric_refraction.get(), 0.0);
+    assert_eq!(custom.topocentric_elevation_corrected.get(), standard.topocentric_elevation_unrefracted.get());
+    assert_eq!(custom.topocentric_azimuth.get(), standard.topocentric_azimuth.get());
+    let explicit = SolarPosition::compute_with_delta_t_and_horizon(time, 67.0, site, zero).ok().unwrap();
+    assert_eq!(explicit.atmospheric_refraction.get(), 0.0);
 }
 
 #[test]
@@ -431,6 +471,52 @@ fn crossings_next_to_the_lower_transit_use_the_direct_ephemeris()
         assert_eq!(event.local.date.day, day);
         assert!(seconds_in_day(event).sub(seconds).abs() < 2e-6);
     }
+}
+
+#[test]
+fn crossings_follow_the_horizon_while_transit_stays_fixed()
+    panics_only_if { ⊤ }
+{
+    let (time, site) = reference().unwrap();
+    let standard = SolarDay::compute(time, site).ok().unwrap();
+    let noon = SolarDay::compute_with_delta_t(time, 69.1, site).ok().unwrap();
+    for degrees in [-1.0_f64, 0.0, 0.5667, 0.75, 1.0] {
+        let horizon = Horizon::from_refraction(degrees).unwrap();
+        let auto = SolarDay::compute_with_horizon(time, site, horizon).ok().unwrap();
+        let rise = auto.sunrise.unwrap().unix_seconds;
+        let set = auto.sunset.unwrap().unix_seconds;
+        let earlier = degrees > 0.5667;
+        if degrees == 0.5667 {
+            assert_eq!(rise, standard.sunrise.unwrap().unix_seconds);
+            assert_eq!(set, standard.sunset.unwrap().unix_seconds);
+        } else {
+            assert_eq!(rise < standard.sunrise.unwrap().unix_seconds, earlier);
+            assert_eq!(set < standard.sunset.unwrap().unix_seconds, !earlier);
+        }
+        let day = SolarDay::compute_with_delta_t_and_horizon(time, 69.1, site, horizon).ok().unwrap();
+        assert_eq!(day.transit.unix_seconds, noon.transit.unix_seconds);
+        assert_eq!(day.transit.local.nanosecond, noon.transit.local.nanosecond);
+        assert_eq!(day.sun_transit_altitude.get(), noon.sun_transit_altitude.get());
+        for event in [day.sunrise.unwrap(), day.sunset.unwrap()] {
+            assert!(altitude(event, site, 0).unwrap().sub(horizon.elevation()).abs() < solar_time::SPA_UNCERTAINTY_DEGREES);
+        }
+    }
+}
+
+#[test]
+fn grazing_crossings_retain_sub_microdegree_horizon_changes()
+    panics_only_if { ⊤ }
+{
+    let time = SpaDateTime::new(utc(2026, 12, 1, 12)).ok().unwrap();
+    let site = Observer::try_at_sea_level_isa(68.95292690684416, -90.0).ok().unwrap();
+    let standard = SolarDay::compute_with_delta_t(time, 69.1, site).ok().unwrap();
+    let horizon = Horizon::from_refraction(0.566699995).unwrap();
+    let short = SolarDay::compute_with_delta_t_and_horizon(time, 69.1, site, horizon).ok().unwrap();
+    assert!(seconds_in_day(short.sunrise.unwrap()) > seconds_in_day(standard.sunrise.unwrap()));
+    assert!(seconds_in_day(short.sunset.unwrap()) < seconds_in_day(standard.sunset.unwrap()));
+    let higher = Horizon::from_refraction(0.56669998).unwrap();
+    let night = SolarDay::compute_with_delta_t_and_horizon(time, 69.1, site, higher).ok().unwrap();
+    assert!(night.sunrise.is_none() && night.sunset.is_none());
 }
 
 #[test]

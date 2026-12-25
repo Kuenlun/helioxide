@@ -5,7 +5,7 @@
 
 #![never_panics]
 
-use helioxide::{Finite, Observer, SolarDay, SolarPosition, SpaDateTime, Surface, TimeZone, ZonedDateTime};
+use helioxide::{Finite, Horizon, Observer, SolarDay, SolarPosition, SpaDateTime, Surface, TimeZone, ZonedDateTime};
 use std::io::{self, Write};
 use std::time::UNIX_EPOCH;
 
@@ -20,7 +20,25 @@ fn main() {
 }
 
 #[unconfined]
+fn horizon() -> Result<Horizon, &'static str> {
+    const USAGE: &str = "Usage: helioxide-rattle [--horizon-refraction DEGREES]";
+    const INVALID: &str = "Horizon refraction must be between -1 and 1 degrees";
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let Some(flag) = args.next_bytes() else {
+        return Ok(Horizon::STANDARD);
+    };
+    let value = args.next_bytes().ok_or(USAGE)?;
+    if flag != b"--horizon-refraction" || args.next_bytes().is_some() {
+        return Err(USAGE);
+    }
+    let degrees = str::from_utf8(value).ok().ok_or(INVALID)?.parse::<f64>().ok().ok_or(INVALID)?;
+    Horizon::from_refraction(degrees).ok_or(INVALID)
+}
+
+#[unconfined]
 fn run() -> Result<(), &'static str> {
+    let horizon = horizon()?;
     let tzif = std::fs::read(MADRID).ok().ok_or("cannot read the Europe/Madrid time zone")?;
     let elapsed = UNIX_EPOCH.try_elapsed().ok().ok_or("cannot read the system clock")?;
     let seconds = i64::try_from(elapsed.as_secs()).ok().ok_or("clock out of range")?;
@@ -31,9 +49,9 @@ fn run() -> Result<(), &'static str> {
     let surface = Surface::try_new(observer.latitude(), 0.0).ok().ok_or("invalid surface")?;
     let now = time.datetime().ok().ok_or("cannot project local time")?;
     let delta_t = time.delta_t_seconds().ok().ok_or("cannot determine delta T")?.get();
-    let position = SolarPosition::compute_with_delta_t(time, delta_t, observer).ok().ok_or("invalid position")?;
+    let position = SolarPosition::compute_with_delta_t_and_horizon(time, delta_t, observer, horizon).ok().ok_or("invalid position")?;
     let incidence = position.surface_incidence(surface).ok().ok_or("invalid incidence")?;
-    let day = SolarDay::compute_with_delta_t(time, delta_t, observer).ok().ok_or("invalid solar day")?;
+    let day = SolarDay::compute_with_delta_t_and_horizon(time, delta_t, observer, horizon).ok().ok_or("invalid solar day")?;
     report(now, &position, incidence, day).ok().ok_or("cannot write to standard output")
 }
 

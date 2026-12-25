@@ -3,8 +3,8 @@
 
 //! Cross-check each supported day against a new ephemeris evaluated at each event.
 
-use helioxide::{Date, DateTime, Observer, SolarDay, SolarPosition, SpaDateTime, TimeZone, ZonedDateTime};
-use helioxide::solar_time::{HORIZON, SPA_UNCERTAINTY_DEGREES, sun_altitude_at_event};
+use helioxide::{Date, DateTime, Horizon, Observer, SolarDay, SolarPosition, SpaDateTime, TimeZone, ZonedDateTime};
+use helioxide::solar_time::{SPA_UNCERTAINTY_DEGREES, sun_altitude_at_event};
 use helioxide::ephemeris::EQUATION_LIMIT_MINUTES;
 use helioxide::time::{MAX_SPA_YEAR, MIN_SPA_YEAR};
 use core::ops::Sub;
@@ -16,6 +16,7 @@ const DIRECTION_STEP_SECONDS: i64 = 60;
 #[derive(Clone, Copy)]
 struct Observation {
     site: Observer,
+    horizon: Horizon,
     delta_t: f64,
     dut1: f64,
 }
@@ -25,7 +26,7 @@ impl Observation {
         let seconds = event.unix_seconds.checked_add(shift)?;
         let utc = SpaDateTime::from_unix(seconds, event.local.nanosecond, TimeZone::Fixed(0)).ok()?;
         let time = utc.try_with_dut1(self.dut1).ok()?;
-        let position = SolarPosition::compute_with_delta_t(time, self.delta_t, self.site).ok()?;
+        let position = SolarPosition::compute_with_delta_t_and_horizon(time, self.delta_t, self.site, self.horizon).ok()?;
         let altitude = sun_altitude_at_event(
             self.site.latitude(), position.geocentric_declination.get(), position.observer_local_hour_angle.get(),
         );
@@ -33,7 +34,7 @@ impl Observation {
         if !altitude.is_finite() || !hour.is_finite() {
             return None;
         }
-        Some((altitude.sub(HORIZON), hour))
+        Some((altitude.sub(self.horizon.elevation()), hour))
     }
 
     fn crossing_residual(
@@ -66,7 +67,7 @@ fn must_rise(before: f64, transit: f64, after: f64) -> bool {
     (before < -margin && transit.max(after) > margin) || (transit < -margin && after > margin)
 }
 
-fn check(day: i64, high_latitude: bool) -> Option<(f64, f64, f64)> {
+fn check(day: i64, high_latitude: bool, target: Horizon) -> Option<(f64, f64, f64)> {
     let date = Date::from_day_number(day)?;
     let noon = DateTime { date, hour: 12, minute: 0, second: 0, nanosecond: 0 };
     // Keep the transit well inside the UTC day while varying its phase.
@@ -88,9 +89,9 @@ fn check(day: i64, high_latitude: bool) -> Option<(f64, f64, f64)> {
         (f64::rounded_from(day.rem_euclid(121)).sub(60.0), time.delta_t_seconds().ok()?.get())
     };
     let site = Observer::try_at_sea_level_isa(latitude, longitude).ok()?;
-    let observation = Observation { site, delta_t, dut1 };
-    let sun = SolarPosition::compute_with_delta_t(time, delta_t, site).ok()?;
-    let events = SolarDay::compute_with_delta_t(time, delta_t, site).ok()?;
+    let observation = Observation { site, horizon: target, delta_t, dut1 };
+    let sun = SolarPosition::compute_with_delta_t_and_horizon(time, delta_t, site, target).ok()?;
+    let events = SolarDay::compute_with_delta_t_and_horizon(time, delta_t, site, target).ok()?;
     if !events.transit.local.date.same(date) {
         return None;
     }
@@ -116,19 +117,20 @@ fn check(day: i64, high_latitude: bool) -> Option<(f64, f64, f64)> {
 }
 
 #[unconfined]
-fn sweep(first: i64, end: i64, high_latitude: bool) -> Option<()> {
+fn sweep(first: i64, end: i64, high_latitude: bool, target: Horizon) -> Option<()> {
+    let cutoff = target.elevation();
     let band = if high_latitude { "60 to 90" } else { "0 to 60" };
     let mut horizon = 0.0_f64;
     let mut transit = 0.0_f64;
     let mut equation = 0.0_f64;
     for day in first..end {
-        let Some((height, angle, minutes)) = check(day, high_latitude) else {
-            writeln!(io::stderr(), "Invalid events at JDN {day}, absolute latitude {band}°").ok()?;
+        let Some((height, angle, minutes)) = check(day, high_latitude, target) else {
+            writeln!(io::stderr(), "Invalid events at JDN {day}, absolute latitude {band}°, cutoff {cutoff}°").ok()?;
             return None;
         };
         if !(height <= SPA_UNCERTAINTY_DEGREES && angle <= SPA_UNCERTAINTY_DEGREES
             && minutes <= EQUATION_LIMIT_MINUTES) {
-            writeln!(io::stderr(), "JDN {day} |latitude| {band}° horizon={height}° transit={angle}° E={minutes} min").ok()?;
+            writeln!(io::stderr(), "JDN {day} |latitude| {band}° cutoff={cutoff}° horizon={height}° transit={angle}° E={minutes} min").ok()?;
             return None;
         }
         horizon = horizon.max(height);
@@ -138,7 +140,7 @@ fn sweep(first: i64, end: i64, high_latitude: bool) -> Option<()> {
     let count = end.checked_sub(first)?;
     writeln!(
         io::stdout(),
-        "{count} days at |latitude| {band}°, max residuals {horizon}° at horizon, {transit}° at transit, max |E| {equation} min",
+        "{count} days at |latitude| {band}°, cutoff {cutoff}°, max residuals {horizon}° at horizon, {transit}° at transit, max |E| {equation} min",
     ).ok()
 }
 
@@ -146,7 +148,10 @@ fn sweep(first: i64, end: i64, high_latitude: bool) -> Option<()> {
 pub fn run() -> Option<()> {
     let first = Date { year: MIN_SPA_YEAR, month: 1, day: 1 }.day_number()?;
     let last = Date { year: MAX_SPA_YEAR, month: 12, day: 31 }.day_number()?;
-    sweep(first, last.checked_add(1)?, false)?;
-    // Sampling half a day either side of transit can cross the UTC date boundary.
-    sweep(first.checked_add(1)?, last, true)
+    for target in [Horizon::STANDARD, Horizon::from_refraction(-1.0)?, Horizon::from_refraction(1.0)?] {
+        sweep(first, last.checked_add(1)?, false, target)?;
+        // Sampling half a day either side of transit can cross the UTC date boundary.
+        sweep(first.checked_add(1)?, last, true, target)?;
+    }
+    Some(())
 }

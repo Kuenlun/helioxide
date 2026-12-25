@@ -39,9 +39,9 @@ pub time-impl-ZonedDateTime-midnight-returns {𝓁} : needs.time-impl-ZonedDateT
 time-impl-ZonedDateTime-midnight-returns known =
     grind_qf ((known.seconds_in_day.ensures.exact _).0 known.in_ok-seconds_in_day.is)
 
-pub position-impl-SolarPosition-compute_with_delta_t-returns {𝓁} :
-    needs.position-impl-SolarPosition-compute_with_delta_t-returns-goal {𝓁}
-position-impl-SolarPosition-compute_with_delta_t-returns known =
+pub position-impl-SolarPosition-compute_with_delta_t_and_horizon-returns {𝓁} :
+    needs.position-impl-SolarPosition-compute_with_delta_t_and_horizon-returns-goal {𝓁}
+position-impl-SolarPosition-compute_with_delta_t_and_horizon-returns known =
     grind_qf (
         (known.in_domain.ensures.value _).0 known.in_ok-in_domain.is,
         known.direction.ensures.value _ known.in_ok-direction.is,
@@ -60,9 +60,9 @@ position-impl-SolarPosition-compute_with_delta_t-returns known =
         known.direction-7.ensures.value _ known.in_ok-direction-7.is
     )
 
-pub position-impl-SolarPosition-compute_with_delta_t-returns-clause-epoch {𝓁} :
-    needs.position-impl-SolarPosition-compute_with_delta_t-returns-clause-epoch-goal {𝓁}
-position-impl-SolarPosition-compute_with_delta_t-returns-clause-epoch known p ok =
+pub position-impl-SolarPosition-compute_with_delta_t_and_horizon-returns-clause-epoch {𝓁} :
+    needs.position-impl-SolarPosition-compute_with_delta_t_and_horizon-returns-clause-epoch-goal {𝓁}
+position-impl-SolarPosition-compute_with_delta_t_and_horizon-returns-clause-epoch known p ok =
     let e = known.new-epoch.result in
     let parts = known.julian_parts.ensures.ieee known.in_ok-parts.field-0
         (grind only (known.ok_or-parts.ensures.value, known.in_ok-parts.is)) in
@@ -81,9 +81,16 @@ position-impl-SolarPosition-compute_with_delta_t-returns-clause-epoch known p ok
             (known.checked-4.ensures.accepts _).0 known.in_ok-checked-4.is,
             (known.checked-5.ensures.accepts _).0 known.in_ok-checked-5.is))
 
-pub position-impl-SolarPosition-compute_with_delta_t-returns-clause-corrections {𝓁} :
-    needs.position-impl-SolarPosition-compute_with_delta_t-returns-clause-corrections-goal {𝓁}
-position-impl-SolarPosition-compute_with_delta_t-returns-clause-corrections known p ok =
+pub position-impl-SolarPosition-compute_with_delta_t_and_horizon-returns-clause-below {𝓁} :
+    needs.position-impl-SolarPosition-compute_with_delta_t_and_horizon-returns-clause-below-goal {𝓁}
+position-impl-SolarPosition-compute_with_delta_t_and_horizon-returns-clause-below known p ok below =
+    grind_qf only (ok, below, known.atmospheric_refraction-refraction.ensures.below,
+        known.latitude-5.ensures.value _ known.in_ok-latitude-5.is,
+        (known.checked-21.ensures.accepts _).0 known.in_ok-checked-21.is)
+
+pub position-impl-SolarPosition-compute_with_delta_t_and_horizon-returns-clause-corrections {𝓁} :
+    needs.position-impl-SolarPosition-compute_with_delta_t_and_horizon-returns-clause-corrections-goal {𝓁}
+position-impl-SolarPosition-compute_with_delta_t_and_horizon-returns-clause-corrections known p ok =
     (grind_qf only (ok, known.geocentric_latitude.ensures.value,
         known.latitude.ensures.value _ known.in_ok-latitude.is,
         known.latitude-2.ensures.value _ known.in_ok-latitude-2.is),

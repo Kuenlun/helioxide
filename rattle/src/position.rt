@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Juan Luis Leal Contreras (Kuenlun)
 
-use crate::{Finite, Observer, SpaDateTime, SpaTimeError, Surface, ephemeris, horizontal, time};
+use crate::{Finite, Horizon, Observer, SpaDateTime, SpaTimeError, Surface, ephemeris, horizontal, time};
 
 /// SPA intermediate and final coordinates at one instant.
 #[derive(Clone, Copy)]
@@ -51,12 +51,13 @@ impl SolarPosition {
     pub fn compute(datetime: SpaDateTime<'_>, observer: Observer) -> Result<Self, SpaTimeError>
         ensures { (p : _) → result ≡ Ok p → specs.Coordinates p }
         ensures corrections { (p : _) → result ≡ Ok p → specs.Corrections p }
+        ensures below { (p : _) → result ≡ Ok p → specs.BelowHorizon specs.standard_cut p }
         ensures epoch {
             (p : _) → result ≡ Ok p → (delta_t : _) × specs.DeltaT delta_t ×
             specs.Epoch datetime.utc datetime.dut1 delta_t p
         }
     {
-        Self::compute_with_delta_t(datetime, datetime.delta_t_seconds()?.get(), observer)
+        Self::compute_with_horizon(datetime, observer, Horizon::STANDARD)
     }
 
     pub fn compute_with_delta_t(
@@ -64,6 +65,35 @@ impl SolarPosition {
     ) -> Result<Self, SpaTimeError>
         ensures { (p : _) → result ≡ Ok p → specs.Coordinates p }
         ensures corrections { (p : _) → result ≡ Ok p → specs.Corrections p }
+        ensures below { (p : _) → result ≡ Ok p → specs.BelowHorizon specs.standard_cut p }
+        ensures delta { (p : _) → result ≡ Ok p → specs.DeltaT delta_t }
+        ensures epoch {
+            (p : _) → result ≡ Ok p → specs.Epoch datetime.utc datetime.dut1 delta_t p
+        }
+    {
+        Self::compute_with_delta_t_and_horizon(datetime, delta_t, observer, Horizon::STANDARD)
+    }
+
+    pub fn compute_with_horizon(
+        datetime: SpaDateTime<'_>, observer: Observer, horizon: Horizon,
+    ) -> Result<Self, SpaTimeError>
+        ensures { (p : _) → result ≡ Ok p → specs.Coordinates p }
+        ensures corrections { (p : _) → result ≡ Ok p → specs.Corrections p }
+        ensures below { (p : _) → result ≡ Ok p → specs.BelowHorizon horizon.elevation p }
+        ensures epoch {
+            (p : _) → result ≡ Ok p → (delta_t : _) × specs.DeltaT delta_t ×
+            specs.Epoch datetime.utc datetime.dut1 delta_t p
+        }
+    {
+        Self::compute_with_delta_t_and_horizon(datetime, datetime.delta_t_seconds()?.get(), observer, horizon)
+    }
+
+    pub fn compute_with_delta_t_and_horizon(
+        datetime: SpaDateTime<'_>, delta_t: f64, observer: Observer, horizon: Horizon,
+    ) -> Result<Self, SpaTimeError>
+        ensures { (p : _) → result ≡ Ok p → specs.Coordinates p }
+        ensures corrections { (p : _) → result ≡ Ok p → specs.Corrections p }
+        ensures below { (p : _) → result ≡ Ok p → specs.BelowHorizon horizon.elevation p }
         ensures delta { (p : _) → result ≡ Ok p → specs.DeltaT delta_t }
         ensures epoch {
             (p : _) → result ≡ Ok p → specs.Epoch datetime.utc datetime.dut1 delta_t p
@@ -88,7 +118,7 @@ impl SolarPosition {
         let topo_hour = horizontal::topocentric_local_hour_angle(hour, topo.parallax_in_right_ascension);
         let projection = horizontal::Projection::horizontal(phi, topo.declination, topo_hour);
         let elevation = projection.elevation();
-        let refraction = horizontal::atmospheric_refraction(elevation, observer.pressure(), observer.temperature());
+        let refraction = horizon.atmospheric_refraction(elevation, observer.pressure(), observer.temperature());
         let corrected = horizontal::topocentric_elevation_corrected(elevation, refraction);
         let azimuth = projection.azimuth();
         let equation = ephemeris::solar_minutes(

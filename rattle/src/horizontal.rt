@@ -8,10 +8,15 @@ use crate::ephemeris::{ARCSECONDS_PER_DEGREE, limit_degrees};
 use core::ops::{Add, Div, Mul, Sub};
 
 ghost { from Rattle.core.specs.Numbers.F64.Operators use IsSum, IsDifference };
-ghost { from Rattle.core.specs.Numbers.F64 use rounded };
+ghost { from Rattle.core.specs.Numbers.F64 use rounded, zero };
+ghost { from RattleIeee.Compare use lt };
 ghost { from RattleIeee.Float use binary64 };
 
 pub const SUN_ELEVATION_AT_HORIZON_DEGREES: f64 = -0.83337;
+const HORIZON_SINE: f64 = -0.014544537537952037;
+const SOLAR_RADIUS_DEGREES: f64 = 0.26667;
+const STANDARD_REFRACTION_DEGREES: f64 = 0.5667;
+const MAX_ABS_REFRACTION: i32 = 1;
 const POLAR_RADIUS_FACTOR: f64 = 0.99664719;
 const EQUATORIAL_RADIUS_METRES: f64 = 6378140.0;
 const SOLAR_PARALLAX_ARCSECONDS: f64 = 8.794;
@@ -121,15 +126,60 @@ pub fn topocentric_elevation_without_refraction(latitude: f64, declination: f64,
     Projection::horizontal(latitude.to_radians().sin_cos(), declination, hour_angle).elevation()
 }
 
-pub fn atmospheric_refraction(elevation: f64, pressure: f64, temperature: f64) -> f64 {
-    if elevation < SUN_ELEVATION_AT_HORIZON_DEGREES {
-        return 0.0;
+/// Solar centre elevation for the upper limb to reach the apparent horizon.
+#[derive(Clone, Copy)]
+pub struct Horizon {
+    elevation: f64,
+    pub(crate) sine: f64,
+}
+
+impl Horizon {
+    // Round the decimal sum once to include the first elevation that receives refraction.
+    pub const STANDARD: Horizon = Horizon { elevation: SUN_ELEVATION_AT_HORIZON_DEGREES, sine: HORIZON_SINE };
+
+    /// Set the refraction at sunrise and sunset in degrees. Zero retains the solar radius.
+    pub fn from_refraction(degrees: f64) -> Option<Self>
+        ensures missing { (result ≡ None) ↔ ¬ specs.HorizonRefraction degrees }
+        ensures accepted { (v : _) → result ≡ Some v → specs.HorizonRefraction degrees }
+        ensures cutoff { (v : _) → result ≡ Some v → specs.HorizonCut degrees v.elevation }
+    {
+        if !(degrees.abs() <= MAX_ABS_REFRACTION as f64) {
+            return None;
+        }
+        if degrees == STANDARD_REFRACTION_DEGREES {
+            return Some(Self::STANDARD);
+        }
+        let elevation = -SOLAR_RADIUS_DEGREES.add(degrees);
+        Some(Self { elevation, sine: elevation.to_radians().sin() })
     }
-    let pressure_ratio = pressure.div(Observer::REFERENCE_PRESSURE_MILLIBARS);
-    let zero = Observer::TEMPERATURE_FLOOR_CELSIUS_EXCLUSIVE;
-    let temperature_ratio = Observer::REFERENCE_TEMPERATURE_CELSIUS.sub(zero).div(temperature.sub(zero));
-    let angle = elevation.add(10.3_f64.div(elevation.add(5.11)));
-    pressure_ratio.mul(temperature_ratio).mul(1.02).div(60.0_f64.mul(angle.to_radians().tan()))
+
+    /// Solar centre elevation in degrees used for crossings and equation 42.
+    #[inline]
+    pub fn elevation(self) -> f64
+        ensures { result ≡ self.elevation }
+    {
+        self.elevation
+    }
+
+    /// Equation 42 in degrees, applied at and above this horizon.
+    #[inline]
+    pub fn atmospheric_refraction(self, elevation: f64, pressure: f64, temperature: f64) -> f64
+        ensures below { lt elevation self.elevation ≡ true → result ≡ zero }
+    {
+        if elevation < self.elevation {
+            return 0.0;
+        }
+        let pressure_ratio = pressure.div(Observer::REFERENCE_PRESSURE_MILLIBARS);
+        let zero = Observer::TEMPERATURE_FLOOR_CELSIUS_EXCLUSIVE;
+        let temperature_ratio = Observer::REFERENCE_TEMPERATURE_CELSIUS.sub(zero).div(temperature.sub(zero));
+        let angle = elevation.add(10.3_f64.div(elevation.add(5.11)));
+        pressure_ratio.mul(temperature_ratio).mul(1.02).div(60.0_f64.mul(angle.to_radians().tan()))
+    }
+}
+
+#[inline]
+pub fn atmospheric_refraction(elevation: f64, pressure: f64, temperature: f64) -> f64 {
+    Horizon::STANDARD.atmospheric_refraction(elevation, pressure, temperature)
 }
 
 #[inline]
