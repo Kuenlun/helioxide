@@ -1,10 +1,10 @@
 # Helioxide in Rattle
 
-This is a native [Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle) implementation of the [Solar Position Algorithm](https://midcdmz.nlr.gov/spa/). The library and example use Rattle's native dialect and standard library. The executable is self-contained. AnTT files specify and prove contracts. Bash and Python drive the build and the numerical checks.
+This is a native [Rattle](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle) implementation of the [Solar Position Algorithm](https://midcdmz.nlr.gov/spa/). The library, example and benchmark use Rattle's native dialect and standard library. The executables are self-contained. AnTT files specify and prove contracts. Bash and Python drive the build and the numerical checks.
 
 ## Build and run
 
-Use x86-64-v3 Linux, a systemd user session with cgroup v2, Bash, GCC, Python 3, curl, GNU tar, zstd, util-linux and the system time zone database. Allow space for Bazel and its dependencies. Run these commands from the repository root.
+Use x86-64-v3 Linux, a systemd user session with cgroup v2, Bash, GCC, Python 3.12 or later, curl, GNU tar, zstd, util-linux and the system time zone database. Allow space for Bazel and its dependencies. Run these commands from the repository root.
 
 ```sh
 ./rattle/helioxide check
@@ -12,7 +12,7 @@ Use x86-64-v3 Linux, a systemd user session with cgroup v2, Bash, GCC, Python 3,
 ./rattle/helioxide install
 ```
 
-The first command prepares the compiler, proves the program and runs the test suites. The first verification of the standard library takes most of the time. Later builds reuse Bazel's validated outputs. The driver serializes local builds, limits CPU use to three cores and disables swap for the build. Its memory limit is the smaller of 7,680 MiB and the available memory above a 4,096 MiB reserve. The driver also stops its own process group if available memory drops below the reserve during a build. Close memory-intensive applications before retrying.
+The first command prepares the compiler, checks the numerical bounds, proves the programs, runs the test suites and checks events on every supported calendar date. The first verification of the standard library takes most of the time. Later builds reuse Bazel's validated outputs. The driver serializes local builds, limits CPU use to three cores and disables swap for the build. Its memory limit is the smaller of 7,680 MiB and the available memory above a 4,096 MiB reserve. The driver also stops its own process group if available memory drops below the reserve during a build. Close memory-intensive applications before retrying.
 
 `run` prints the current position, incidence and civil-day events for Alicante in Europe/Madrid. `install` writes `helioxide-rattle` to `~/.local/bin`. Use `setup` to install only the toolchain or `build` to produce `rattle/bazel-bin/cli/sun`. Set `HELIOXIDE_PREFIX` to change the installation prefix.
 
@@ -30,10 +30,21 @@ The calendar includes Julian leap days and skips October 5 through 14, 1582. The
 
 ## What verification covers
 
-The computation libraries are total. Their contracts cover termination and freedom from panics. The program uses fallible system calls and reports errors. The driver compares each executable byte for byte with its verified verdict and rejects foreign axioms.
+The computation libraries are total. Their contracts cover termination and freedom from panics. The programs use fallible system calls and report errors. The driver compares each executable byte for byte with its verified verdict and rejects foreign axioms.
 
-- The [calendar proofs](calendar/proofs/Lib.antt) establish the correspondence of civil dates with consecutive day numbers and of timestamps with integer seconds and nanoseconds. They cover the calendar reform, the Unix epoch, leap years, negative seconds and the exact binary64 operations used for the Julian day and its UT1 phase.
+- The [calendar proofs](calendar/proofs/Lib.antt) establish the correspondence of civil dates with consecutive day numbers and of timestamps with integer seconds and nanoseconds. They cover the calendar reform, the Unix epoch, leap years, negative seconds and the exact binary64 operations used for the Julian day and its UT1 phase. The decimal year uses the number of days between consecutive starts of the year. The ΔT contracts specify which observations interpolation needs, when a single endpoint suffices and how the subtraction and fused multiply-add round.
 - [Input and result contracts](src/types.rt) check the observer and surface domains. The [binary64 proof](proofs/Encoding.antt) detects an all-ones exponent, covering infinities and all NaN payloads. Each accepted result retains its exact bits, including signed zero and subnormals. [Coordinate contracts](specs/Lib.antt) constrain directions, latitudes, incidence and the sign of the Earth-Sun distance.
+- The [position proofs](proofs/Lib.antt) link the five reported Julian time fields to UTC, DUT1 and the selected ΔT. They verify the sign of the geocentric latitude and the binary64 arithmetic connecting the reported operands to the corrected obliquity, aberration, apparent longitude, horizontal parallax, topocentric right ascension and hour angle, corrected elevation and zenith. The proofs check the rounded parallax and aberration coefficients against the exact decimal fractions in SPA.
 - The [time contracts](src/time.rt) relate local seconds to UTC and the offset. The [event contracts](src/solar_time.rt) require the transit's date to match the selected local day and pair each crossing with its hour angle. They check the solver's acceptance limits and specify the conversion from fractional days to integer nanoseconds.
+- The [numerical certificate](NUMERICS.md) uses exact rational arithmetic to check the automatic ΔT range and bound errors from UTC conversion through the periodic series, parallax, refraction, panel incidence and the angular residuals of returned events. It also bounds the time to a model transit and, up to 60° in absolute latitude, a model horizon crossing.
 
 The contracts apply under Rattle's [trust assumptions](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md), including its model of x86-64 and Linux. The compiler front end, proof checker, input data, physical accuracy of the solar model and availability of system resources remain separate assumptions. The low-level formula helpers accept raw floating-point arguments. Use the checked interface for validated results.
+
+## Reproduce the measurements
+
+Run `./rattle/helioxide bench` and `cargo bench --locked --bench spa` on the same idle CPU. Both take the median of nine samples over 4,096 prebuilt UTC cases with ΔT fixed at 67 seconds. `SPA_ZA` calculates the full position. `SPA_ALL` adds surface incidence and the civil day's events. `./rattle/helioxide csv` exports the inputs and results. Event times are seconds relative to the input's UTC midnight and retain day offsets.
+
+Run `./rattle/helioxide sweep` to reevaluate the position at each returned event. Both passes use longitude zero and check the local date, horizon altitude, transit hour angle and equation of time.
+
+- Every supported date gets one latitude between -60° and 60° with automatic ΔT. Both crossings must occur in order on opposite sides of the transit.
+- Each interior date gets a second site between 60° and 90° in absolute latitude. The sweep alternates hemispheres, tests the two ΔT limits and reaches both poles. For a missing crossing it checks for a sign change beyond the SPA uncertainty at transit and 12 hours on either side. The two boundary dates are excluded because those observations can fall outside the supported years.

@@ -6,8 +6,8 @@ set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
 mode=${1:-check}
 case "$mode" in
-    setup|check|build|run|install) ;;
-    *) echo "Usage: $0 [setup|check|build|run|install]" >&2; exit 2 ;;
+    setup|check|build|run|install|bench|csv|sweep) ;;
+    *) echo "Usage: $0 [setup|check|build|run|install|bench|csv|sweep]" >&2; exit 2 ;;
 esac
 if [[ $(uname -sm) != 'Linux x86_64' ]] || ! grep -qw avx2 /proc/cpuinfo; then
     echo "This Rattle target requires x86-64 Linux with AVX2." >&2
@@ -49,9 +49,17 @@ verified() {
 
 case "$mode" in
     check)
+        "${scope[@]}" python3 -I certify.py
         bazel test --nocache_test_results --nobuild_tests_only //...
         verified cli/sun
+        verified bench/spa
         "${scope[@]}" bazel-bin/cli/sun > /dev/null
+        "${scope[@]}" bazel-bin/bench/spa --sweep
+        ;;
+    bench|csv|sweep)
+        bazel build //bench:spa
+        verified bench/spa
+        "${scope[@]}" bazel-bin/bench/spa "--$mode"
         ;;
     build|run|install)
         bazel build //cli:sun
