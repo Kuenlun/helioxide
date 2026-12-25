@@ -1951,6 +1951,38 @@ mod tests {
     }
 
     #[test]
+    fn a_single_crossing_at_the_polar_split_is_retained() {
+        // The 224-bit series changes sign within a microsecond of each UTC time.
+        for (month, day, latitude, longitude, delta_t, micros) in [
+            (
+                3,
+                18,
+                89.937_08_f64,
+                89.090_189_738_594_06_f64,
+                69.099_973_599_401_1_f64,
+                43_899_704_887_i64,
+            ),
+            (
+                9,
+                25,
+                89.938_1_f64,
+                35.758_398_316_789_7_f64,
+                69.100_006_915_034_74_f64,
+                12_525_553_300_i64,
+            ),
+        ] {
+            let time = SpaDateTime::new(utc(2026, month, day, 12, 0, 0));
+            let site = Observer::try_at_sea_level_isa(latitude, longitude).unwrap();
+            let events = SolarDay::compute_with_delta_t(&time, delta_t, site).unwrap();
+            assert_eq!(events.sunrise.is_some(), month == 3);
+            assert_eq!(events.sunset.is_some(), month == 9);
+            let event = events.sunrise.or(events.sunset).unwrap();
+            let expected = utc(2026, month, day, 0, 0, 0) + SignedDuration::from_micros(micros);
+            assert!(event.duration_since(&expected).abs() < SignedDuration::from_micros(1));
+        }
+    }
+
+    #[test]
     fn three_polar_crossings_prefer_the_pair_around_the_maximum() {
         let site = Observer::try_at_sea_level_isa(89.903, 90.0).unwrap();
         let time = SpaDateTime::new(utc(2026, 3, 18, 12, 0, 0));

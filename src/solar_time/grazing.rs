@@ -146,8 +146,7 @@ impl Curve {
         (x.abs() <= RADIUS).then(|| self.value(x) < 0.0_f64)
     }
 
-    fn extremum(&self, lower: f64, upper: f64, maximum: bool) -> HorizonPoint {
-        let x = EventModel::bisect(lower, upper, !maximum, |t, _| Some(self.slope(t) < 0.0_f64));
+    fn point(&self, x: f64) -> HorizonPoint {
         HorizonPoint {
             fraction: x.mul_add(STEP_DAYS, self.center),
             above: self.value(x) > 0.0_f64,
@@ -155,12 +154,16 @@ impl Curve {
         }
     }
 
+    fn extremum(&self, lower: f64, upper: f64, maximum: bool) -> HorizonPoint {
+        let x = EventModel::bisect(lower, upper, !maximum, |t, _| Some(self.slope(t) < 0.0_f64));
+        self.point(x)
+    }
+
     pub(super) fn turning_point(&self, maximum: bool) -> HorizonPoint {
         self.extremum(-RADIUS, RADIUS, maximum)
     }
 
     // The inflection of the local cubic separates closely spaced extrema.
-    // If the slope keeps its sign, the two bisections meet at the split.
     pub(super) fn close_turns(&self, maximum_first: bool) -> Option<(HorizonPoint, HorizonPoint)> {
         let [_, _, quadratic, cubic, ..] = self.coefficients;
         let divisor = 3.0_f64 * cubic;
@@ -171,6 +174,17 @@ impl Curve {
             return None;
         }
         let split = -quadratic / divisor;
+        let slope = self.slope(split);
+        let reversed = if maximum_first {
+            slope < 0.0_f64
+        } else {
+            slope > 0.0_f64
+        };
+        if !reversed {
+            // Separate bisections can leave a crossing between their last midpoints.
+            let point = self.point(split);
+            return Some((point, point));
+        }
         Some((
             self.extremum(-RADIUS, split, maximum_first),
             self.extremum(split, RADIUS, !maximum_first),
@@ -182,6 +196,25 @@ impl Curve {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::Curve;
+    use crate::test_fixtures::assert_same_bits;
+
+    #[test]
+    fn monotone_curves_share_the_point_at_the_split() {
+        // Both x³ and x³ + x cross zero without turning, as do their negatives.
+        for (maximum_first, sign) in [(true, 1.0_f64), (false, -1.0_f64)] {
+            for slope in [0.0_f64, sign] {
+                let curve = Curve {
+                    center: 0.0,
+                    coefficients: [
+                        0.0_f64, slope, 0.0_f64, sign, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64,
+                    ],
+                };
+                let (left, right) = curve.close_turns(maximum_first).unwrap();
+                assert_same_bits(left.fraction, right.fraction);
+                assert_eq!(left.above, right.above);
+            }
+        }
+    }
 
     #[test]
     fn a_single_turn_in_the_window_does_not_create_a_pair() {

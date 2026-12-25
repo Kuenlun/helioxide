@@ -580,6 +580,26 @@ fn close_turns_across_millennia_distinguish_a_single_sunset()
 }
 
 #[test]
+fn a_single_crossing_at_the_polar_split_is_retained()
+    panics_only_if { ⊤ }
+{
+    // The 224-bit series changes sign within a microsecond of each UTC time.
+    for (month, day, latitude, longitude, delta_t, seconds) in [
+        (3, 18, 89.93708_f64, 89.09018973859406_f64, 69.0999735994011_f64, 43899.704887_f64),
+        (9, 25, 89.9381, 35.7583983167897, 69.10000691503474, 12525.553300),
+    ] {
+        let time = SpaDateTime::new(utc(2026, month, day, 12)).ok().unwrap();
+        let site = Observer::try_at_sea_level_isa(latitude, longitude).ok().unwrap();
+        let events = SolarDay::compute_with_delta_t(time, delta_t, site).ok().unwrap();
+        assert_eq!(events.sunrise.is_some(), month == 3);
+        assert_eq!(events.sunset.is_some(), month == 9);
+        let event = events.sunrise.or(events.sunset).unwrap();
+        assert_eq!(event.local.date.day, day);
+        assert!(seconds_in_day(event).sub(seconds).abs() < 0.000001);
+    }
+}
+
+#[test]
 fn three_polar_crossings_prefer_the_pair_around_the_maximum()
     panics_only_if { ⊤ }
 {
