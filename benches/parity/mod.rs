@@ -9,17 +9,53 @@ use std::io::{self, Write};
 
 type Check = Result<(), Box<dyn std::error::Error>>;
 
-// Absolute tolerances for this fixed set of UTC cases. The implementations
-// retain different low bits of the Julian day and reduce SIMD lanes differently.
-fn tolerance(column: &str, reference: f64) -> f64 {
+// The clock inputs and derived time scales follow identical binary64 steps.
+// The remaining tolerances cover the fixed corpus and its two math libraries.
+fn agrees(column: &str, rust: f64, rattle: f64) -> bool {
+    const TURN: f64 = 360.0;
+    const HALF: f64 = TURN / 2.0;
+    const ANGLE_ERROR: f64 = 1e-10;
+    if !rust.is_finite() || !rattle.is_finite() {
+        return false;
+    }
+    let distance = (rust - rattle).abs();
+    let circular = distance.min(TURN - distance);
     match column {
-        "case" | "year" | "month" | "day" | "hour" | "minute" | "second" | "latitude"
-        | "longitude" => 0.0,
-        "julian_day" | "julian_ephemeris_day" => reference.next_up() - reference,
-        "julian_century" | "julian_ephemeris_century" | "julian_ephemeris_millennium" => 1e-14,
-        "earth_radius_vector" => 1e-12,
-        "sunrise_s" | "transit_s" | "sunset_s" => 1e-6,
-        _ => 1e-8,
+        "case"
+        | "year"
+        | "month"
+        | "day"
+        | "hour"
+        | "minute"
+        | "second"
+        | "latitude"
+        | "longitude"
+        | "julian_day"
+        | "julian_ephemeris_day"
+        | "julian_century"
+        | "julian_ephemeris_century"
+        | "julian_ephemeris_millennium" => rust.to_bits() == rattle.to_bits(),
+        "earth_heliocentric_longitude"
+        | "geocentric_longitude"
+        | "mean_sidereal_time"
+        | "geocentric_right_ascension"
+        | "observer_local_hour_angle"
+        | "astronomers_azimuth"
+        | "topocentric_azimuth" => {
+            (0.0..TURN).contains(&rust) && (0.0..TURN).contains(&rattle) && circular <= ANGLE_ERROR
+        }
+        "astronomers_azimuth_signed" | "sunrise_hour_angle" | "sunset_hour_angle" => {
+            let valid = |angle| -HALF < angle && angle <= HALF;
+            valid(rust) && valid(rattle) && circular <= ANGLE_ERROR
+        }
+        "earth_radius_vector" => distance <= 1e-12,
+        "sunrise_s" | "transit_s" | "sunset_s" => {
+            // Recover the integral ticks before subtracting fractional seconds.
+            const MAX_TICK_DIFFERENCE: f64 = 2.0;
+            let nanos = |seconds: f64| (seconds * 1e9).round();
+            (nanos(rust) - nanos(rattle)).abs() <= MAX_TICK_DIFFERENCE
+        }
+        _ => distance <= ANGLE_ERROR,
     }
 }
 
@@ -85,8 +121,7 @@ fn compare(
         let Some(rattle) = values.next().and_then(|v| v.parse::<f64>().ok()) else {
             return Err(format!("Missing or invalid {name} in Rattle case {index}").into());
         };
-        if !rust.is_finite() || !rattle.is_finite() || (rattle - rust).abs() > tolerance(name, rust)
-        {
+        if !agrees(name, rust, rattle) {
             return Err(format!("Case {index}, {name} has Rust {rust} and Rattle {rattle}").into());
         }
     }

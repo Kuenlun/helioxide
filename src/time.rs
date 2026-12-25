@@ -91,7 +91,11 @@ impl SpaDateTime {
     }
 
     pub(crate) fn utc(&self) -> DateTime {
-        Offset::UTC.to_datetime(self.datetime.timestamp())
+        if self.datetime.offset() == Offset::UTC {
+            self.datetime.datetime()
+        } else {
+            Offset::UTC.to_datetime(self.datetime.timestamp())
+        }
     }
 
     /// Civil instant and its time zone.

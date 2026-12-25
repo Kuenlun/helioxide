@@ -12,17 +12,12 @@ use core::fmt;
 
 use crate::helper::{FULL_REVOLUTION_DEGREES, wrap_positive_period};
 use crate::time::{SECONDS_PER_DAY, SpaTimeError, validate_spa_time};
-use jiff::{
-    SignedDuration, Timestamp, ZonedDateTime,
-    tz::{Offset, TimeZone},
-};
+use jiff::{SignedDuration, Timestamp, ZonedDateTime, tz::TimeZone};
 
 use crate::SpaDateTime;
 use crate::geocentric::Ephemeris;
-use crate::julian::{
-    NANOS_PER_DAY, julian_day_and_phase, julian_ephemeris_century, julian_ephemeris_day,
-};
-use crate::sidereal::{mean_sidereal_time_with_phase, sidereal_rate};
+use crate::julian::{JulianDate, NANOS_PER_DAY, julian_parts};
+use crate::sidereal::{sidereal_rate, sidereal_rotation};
 use crate::spa::Observer;
 
 /// Solar disk radius `0.26667°` plus horizon refraction `0.5667°`, negated.
@@ -288,10 +283,10 @@ impl SolarDay {
     ) -> Result<Self, SpaTimeError> {
         validate_spa_time(datetime.utc(), delta_t_seconds)?;
         let tz = datetime.datetime().time_zone();
-        let utc_anchor =
+        let (utc_anchor, start) =
             local_civil_day_anchor(datetime.datetime()).ok_or(SpaTimeError::EventOutOfRange)?;
-        let (day, phase) = utc_anchor.day_and_phase(datetime.dut1());
-        let model = EventModel::new(day, phase, delta_t_seconds, observer);
+        let ut = start.add_seconds(datetime.dut1());
+        let model = EventModel::new(ut, delta_t_seconds, observer);
         let transit_event = model.transit();
         let (sunrise_event, sunset_event) =
             model.horizon_events(transit_event, observer.latitude());
@@ -363,11 +358,9 @@ fn event_datetime(
                 .ok()
                 .map(|instant| instant.to_zoned_datetime(timezone.clone()))
         }
-        DayStart::Historical { jd, phase } => {
-            // Keep the UTC clock separate from the large day number across a date carry.
-            let day = (jd - phase).round();
-            let clock = ((phase + 0.5_f64) * NANOS_PER_DAY).round();
-            crate::julian::calendar_datetime(day, clock + nanos)
+        DayStart::Historical(start) => {
+            let clock = ((start.phase + 0.5_f64) * NANOS_PER_DAY).round();
+            crate::julian::calendar_datetime(start.noon, clock + nanos)
                 .and_then(|utc| crate::julian::project_calendar_datetime(utc, timezone))
         }
     }
@@ -430,20 +423,20 @@ struct EventModel {
 }
 
 impl EventModel {
-    fn new(day: f64, phase: f64, delta_t: f64, observer: Observer) -> Self {
-        let start = julian_ephemeris_day(day, delta_t);
-        let sidereal = mean_sidereal_time_with_phase(day, phase);
+    fn new(ut: JulianDate, delta_t: f64, observer: Observer) -> Self {
+        let start = ut.add_seconds(delta_t);
+        let sidereal = sidereal_rotation(ut.days_since_j2000(0.0), ut.phase);
         let longitude = observer.longitude();
         // Near midnight, the true transit can belong to a different rotation
         // than mean noon. Anchor it at the start of the civil day.
-        let mean_noon = wrap_positive_period(-phase - longitude / FULL_REVOLUTION_DEGREES, 1.0);
+        let mean_noon = wrap_positive_period(-ut.phase - longitude / FULL_REVOLUTION_DEGREES, 1.0);
         let margin = NOON_MARGIN_DAYS;
         let center = if (margin..=1.0_f64 - margin).contains(&mean_noon) {
             mean_noon
         } else {
-            approximate_sun_transit_time(event_coordinates(start).0, longitude, sidereal)
+            approximate_sun_transit_time(event_coordinates(start, 0.0).0, longitude, sidereal)
         };
-        let (alpha, delta) = event_coordinates(start + center);
+        let (alpha, delta) = event_coordinates(start, center);
         let latitude_sin_cos = observer.latitude().to_radians().sin_cos();
         let horizon_sine = SUN_ELEVATION_AT_HORIZON_DEGREES.to_radians().sin();
         let cosine =
@@ -451,11 +444,11 @@ impl EventModel {
         let arc = cosine.clamp(-1.0, 1.0).acos() / std::f64::consts::TAU;
         // Sample near each crossing and keep the nodes separate on short polar days.
         let spacing = if arc > margin { arc } else { 0.5_f64 };
-        let (previous_alpha, previous_delta) = event_coordinates(start + (center - spacing));
-        let (next_alpha, next_delta) = event_coordinates(start + (center + spacing));
+        let (previous_alpha, previous_delta) = event_coordinates(start, center - spacing);
+        let (next_alpha, next_delta) = event_coordinates(start, center + spacing);
         Self {
             sidereal,
-            rotation: sidereal_rate(day),
+            rotation: sidereal_rate(ut.century_at(0.0)),
             center,
             mean_alpha: Interpolation::new(previous_alpha, alpha, next_alpha, spacing),
             delta: Interpolation::new(previous_delta, delta, next_delta, spacing),
@@ -664,43 +657,29 @@ impl EventModel {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum DayStart {
     Gregorian(Timestamp),
-    Historical { jd: f64, phase: f64 },
+    Historical(JulianDate),
 }
 
-impl DayStart {
-    fn day_and_phase(self, dut1: f64) -> (f64, f64) {
-        match self {
-            Self::Gregorian(timestamp) => {
-                julian_day_and_phase(Offset::UTC.to_datetime(timestamp), dut1)
-            }
-            Self::Historical { jd, phase } => {
-                let correction = dut1 / SECONDS_PER_DAY;
-                (jd + correction, phase + correction)
-            }
-        }
-    }
-}
-
-fn local_civil_day_anchor(datetime: &ZonedDateTime) -> Option<DayStart> {
+fn local_civil_day_anchor(datetime: &ZonedDateTime) -> Option<(DayStart, JulianDate)> {
     let start = datetime.start_of_day().ok()?;
-    if crate::julian::is_fully_gregorian_year(start.year()) {
-        return Some(DayStart::Gregorian(start.timestamp()));
-    }
-
-    if crate::julian::is_gregorian_reform_gap(start.date()) {
-        return None;
-    }
     // Apply the offset on the mixed calendar. The preceding UTC evening can
     // fall on a Julian leap day or on October 4 just before the reform.
-    let offset = f64::from(start.offset().seconds());
-    let (jd, phase) = julian_day_and_phase(start.datetime(), -offset);
-    Some(DayStart::Historical { jd, phase })
+    let utc = julian_parts(start.datetime(), -f64::from(start.offset().seconds()));
+    if !utc.noon.is_finite() {
+        return None;
+    }
+    let anchor = if crate::julian::is_fully_gregorian_year(start.year()) {
+        DayStart::Gregorian(start.timestamp())
+    } else {
+        DayStart::Historical(utc)
+    };
+    Some((anchor, utc))
 }
 
 // Interpolate α - Δψ cos ε against mean sidereal time. Each sample
 // supplies its own equation of the equinoxes, including across midnight.
-fn event_coordinates(day: f64) -> (f64, f64) {
-    let sun = Ephemeris::at(julian_ephemeris_century(day));
+fn event_coordinates(start: JulianDate, offset_days: f64) -> (f64, f64) {
+    let sun = Ephemeris::at(start.century_at(offset_days));
     let mean_alpha = (-sun.nutation_longitude)
         .mul_add(sun.true_obliquity.to_radians().cos(), sun.right_ascension);
     (mean_alpha, sun.declination)
@@ -904,7 +883,7 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(
-            super::local_civil_day_anchor(dt.datetime()).unwrap(),
+            super::local_civil_day_anchor(dt.datetime()).unwrap().0,
             DayStart::Gregorian(utc(2017, 10, 15, 3, 0, 0).timestamp())
         );
         let observer = Observer::try_new(-23.533, -46.625, 760.0, 1010.0, 22.0).unwrap();
@@ -1516,7 +1495,7 @@ mod tests {
         use super::event_datetime;
         use crate::SpaTimeError;
 
-        let last_julian = super::local_civil_day_anchor(&utc(1582, 10, 4, 0, 0, 0)).unwrap();
+        let (last_julian, _) = super::local_civil_day_anchor(&utc(1582, 10, 4, 0, 0, 0)).unwrap();
         let last_tick = 1.0_f64 - 1.0_f64 / super::NANOS_PER_DAY;
         assert_eq!(
             event_datetime(last_julian, &TimeZone::UTC, last_tick).unwrap(),
@@ -1527,7 +1506,7 @@ mod tests {
             utc(1582, 10, 15, 0, 0, 0)
         );
         let leap_eve = SpaDateTime::new(utc(-1000, 2, 28, 0, 0, 0));
-        let julian_leap_eve = super::local_civil_day_anchor(leap_eve.datetime()).unwrap();
+        let (julian_leap_eve, _) = super::local_civil_day_anchor(leap_eve.datetime()).unwrap();
         assert_eq!(
             event_datetime(julian_leap_eve, &TimeZone::UTC, 1.0),
             Err(SpaTimeError::EventOutOfRange)
