@@ -414,7 +414,7 @@ impl SolarPosition {
     /// using [observed or estimated ΔT](crate::delta_t).
     ///
     /// # Errors
-    /// Returns [`SpaTimeError`] for an unsupported UTC date or invalid ΔT.
+    /// Returns [`SpaTimeError`] for a UTC date outside the SPA calendar.
     pub fn compute_with_horizon(
         datetime: &SpaDateTime,
         observer: Observer,

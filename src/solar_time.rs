@@ -285,7 +285,7 @@ impl SolarDay {
     /// ΔT from [observations or polynomials](crate::delta_t).
     ///
     /// # Errors
-    /// Returns [`SpaTimeError`] for unsupported UTC years, invalid delta T,
+    /// Returns [`SpaTimeError`] for a UTC date outside the SPA calendar,
     /// unrepresentable event times or a local date with no solar transit.
     pub fn compute(datetime: &SpaDateTime, observer: Observer) -> Result<Self, SpaTimeError> {
         Self::compute_with_horizon(datetime, observer, Horizon::STANDARD)
@@ -295,7 +295,7 @@ impl SolarDay {
     /// with an explicit `ΔT = TT − UT1` (seconds).
     ///
     /// # Errors
-    /// Returns [`SpaTimeError`] for unsupported UTC years, invalid delta T,
+    /// Returns [`SpaTimeError`] for an unsupported UTC date, invalid ΔT,
     /// unrepresentable event times or a local date with no solar transit.
     pub fn compute_with_delta_t(
         datetime: &SpaDateTime,
@@ -314,7 +314,7 @@ impl SolarDay {
     /// using [observed or estimated ΔT](crate::delta_t).
     ///
     /// # Errors
-    /// Returns [`SpaTimeError`] for unsupported UTC years, invalid delta T,
+    /// Returns [`SpaTimeError`] for a UTC date outside the SPA calendar,
     /// unrepresentable event times or a local date with no solar transit.
     pub fn compute_with_horizon(
         datetime: &SpaDateTime,
@@ -328,7 +328,7 @@ impl SolarDay {
     /// Like [`Self::compute_with_horizon`] with explicit ΔT in seconds.
     ///
     /// # Errors
-    /// Returns [`SpaTimeError`] for unsupported UTC years, invalid delta T,
+    /// Returns [`SpaTimeError`] for an unsupported UTC date, invalid ΔT,
     /// unrepresentable event times or a local date with no solar transit.
     pub fn compute_with_delta_t_and_horizon(
         datetime: &SpaDateTime,
