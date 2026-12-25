@@ -12,6 +12,25 @@
 use std::process::Command;
 
 #[test]
+fn closed_output_pipe_returns_an_error() -> std::io::Result<()> {
+    const EXIT_FAILURE: i32 = 1;
+
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let output = Command::new(env!("CARGO_BIN_EXE_helioxide"))
+        .stdout(writer)
+        .output()?;
+    assert_eq!(
+        output.status.code(),
+        Some(EXIT_FAILURE),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.stderr.is_empty());
+    Ok(())
+}
+
+#[test]
 fn binary_runs_and_prints_expected_output_markers() -> Result<(), Box<dyn std::error::Error>> {
     let output = Command::new(env!("CARGO_BIN_EXE_helioxide")).output()?;
 
