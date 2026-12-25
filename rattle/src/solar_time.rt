@@ -46,6 +46,9 @@ pub struct SolarDay {
 impl SolarDay {
     pub fn compute(datetime: SpaDateTime<'_>, observer: Observer) -> Result<Self, SpaTimeError>
         ensures { (day : _) → result ≡ Ok day → specs.Events day }
+        ensures date {
+            (day : _) → result ≡ Ok day → specs.OnLocalDate datetime.utc datetime.offset day.transit.local.date
+        }
     {
         Self::compute_with_delta_t(datetime, datetime.delta_t_seconds()?.get(), observer)
     }
@@ -54,6 +57,9 @@ impl SolarDay {
         datetime: SpaDateTime<'_>, delta_t: f64, observer: Observer,
     ) -> Result<Self, SpaTimeError>
         ensures { (day : _) → result ≡ Ok day → specs.Events day }
+        ensures date {
+            (day : _) → result ≡ Ok day → specs.OnLocalDate datetime.utc datetime.offset day.transit.local.date
+        }
     {
         time::validate_delta_t(delta_t)?;
         Self::for_day(datetime.datetime()?, datetime.time_zone(), datetime.dut1(), delta_t, observer)
@@ -395,10 +401,20 @@ impl EventModel {
         let minimum_before = self.extremum(transit.sub(radius), morning, false);
         let maximum = self.extremum(morning, evening, true);
         let minimum_after = self.extremum(evening, transit.add(radius), false);
-        (self.crossing(minimum_before, maximum, true), self.crossing(maximum, minimum_after, false))
+        // A minimum can drift inside the twelve-hour window. Seasonal motion
+        // can then carry the Sun across the horizon on its outer side.
+        (
+            self.crossing(minimum_before, maximum, true)
+                .or_else(|| self.crossing(minimum_after, upper, true)),
+            self.crossing(maximum, minimum_after, false)
+                .or_else(|| self.crossing(lower, minimum_before, false)),
+        )
     }
 
     fn crossing(&self, lower: f64, upper: f64, rising: bool) -> Option<Event> {
+        if lower >= upper {
+            return None;
+        }
         let start = self.altitude(lower);
         let end = self.altitude(upper);
         let bracketed = if rising {

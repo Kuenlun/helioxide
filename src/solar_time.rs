@@ -205,25 +205,9 @@ fn signed_hour_angle(raw: f64) -> f64 {
     }
 }
 
-/// `hᵢ = arcsin(sin φ · sin δ'ᵢ + cos φ · cos δ'ᵢ · cos H'ᵢ)` (degrees).
-/// Equation A12.
-#[inline]
-#[must_use]
-pub fn sun_altitude_at_event(
-    observer_latitude: f64,
-    interpolated_declination: f64,
-    event_local_hour_angle: f64,
-) -> f64 {
-    let (sin_phi, cos_phi) = observer_latitude.to_radians().sin_cos();
-    let (sin_delta, cos_delta) = interpolated_declination.to_radians().sin_cos();
-    let cos_h = event_local_hour_angle.to_radians().cos();
-
-    (cos_phi * cos_delta)
-        .mul_add(cos_h, sin_phi * sin_delta)
-        .clamp(-1.0, 1.0)
-        .asin()
-        .to_degrees()
-}
+/// Event altitude in degrees, using the interpolated declination and hour angle (A12).
+#[doc(inline)]
+pub use crate::horizontal::topocentric_elevation_without_refraction as sun_altitude_at_event;
 
 /// `T = m₀ − H'₀ / 360`. Equation A13.
 #[inline]
@@ -423,6 +407,7 @@ const TRANSIT_REFINEMENT_STEPS: usize = 4;
 /// Bound the difference from mean noon, including up to one day of TT offset.
 const NOON_MARGIN_DAYS: f64 = 8.0 / FULL_REVOLUTION_DEGREES;
 const SEARCH_RADIUS: f64 = 0.75;
+const SPA_UNCERTAINTY_DEGREES: f64 = 0.0003;
 const GOLDEN_SECTION_RATIO: f64 = 0.618_033_988_749_894_9;
 
 #[derive(Debug, Clone, Copy)]
@@ -535,22 +520,34 @@ impl EventModel {
         let transit = noon.fraction_of_day;
         // Bound declination over the whole search interval using the
         // quadratic at transit. A polar day or night needs no extrema search.
+        let offset = transit - self.center;
         let drift = self.delta.curvature.abs().mul_add(
             0.5_f64 * SEARCH_RADIUS * SEARCH_RADIUS,
-            self.delta.rate(transit - self.center).abs() * SEARCH_RADIUS,
+            self.delta.rate(offset).abs() * SEARCH_RADIUS,
         );
-        let highest = 90.0_f64 - (latitude - noon.interpolated_declination).abs() + drift;
-        let lowest = (latitude + noon.interpolated_declination).abs() - 90.0_f64 - drift;
-        if highest < SUN_ELEVATION_AT_HORIZON_DEGREES || lowest > SUN_ELEVATION_AT_HORIZON_DEGREES {
+        let meridian = 90.0_f64 - (latitude - noon.interpolated_declination).abs();
+        let opposite = (latitude + noon.interpolated_declination).abs() - 90.0_f64;
+        let horizon = SUN_ELEVATION_AT_HORIZON_DEGREES;
+        if meridian + drift < horizon || opposite - drift > horizon {
             return (None, None);
         }
 
         let lower = transit - 0.5_f64;
         let upper = transit + 0.5_f64;
-        let horizon = self.horizon_sine;
-        if self.altitude_sine_at(lower) < horizon
-            && self.altitude_sine_at(transit) > horizon
-            && self.altitude_sine_at(upper) < horizon
+        // Bound the departure from the opposite meridian after half a day.
+        // Only a grazing horizon needs three explicit altitude evaluations.
+        let residual = noon.local_hour_angle.abs() + SPA_UNCERTAINTY_DEGREES;
+        let rate = self.rotation - FULL_REVOLUTION_DEGREES - self.mean_alpha.rate(offset);
+        let phase = self
+            .mean_alpha
+            .curvature
+            .abs()
+            .mul_add(0.125, rate.abs().mul_add(0.5, residual));
+        let separated = meridian - residual > horizon && opposite + drift + phase < horizon;
+        if separated
+            || (self.altitude_sine_at(lower) < self.horizon_sine
+                && self.altitude_sine_at(transit) > self.horizon_sine
+                && self.altitude_sine_at(upper) < self.horizon_sine)
         {
             // A4 to A6 give a close initial estimate. Keep the date offset
             // when either crossing falls outside this civil day.
@@ -577,13 +574,20 @@ impl EventModel {
         let minimum_before = self.extremum(transit - SEARCH_RADIUS, transit - 0.25_f64, false);
         let maximum = self.extremum(transit - 0.25_f64, transit + 0.25_f64, true);
         let minimum_after = self.extremum(transit + 0.25_f64, transit + SEARCH_RADIUS, false);
+        // A minimum can drift inside the twelve-hour window. Seasonal motion
+        // can then carry the Sun across the horizon on its outer side.
         (
-            self.crossing(minimum_before, maximum, true),
-            self.crossing(maximum, minimum_after, false),
+            self.crossing(minimum_before, maximum, true)
+                .or_else(|| self.crossing(minimum_after, upper, true)),
+            self.crossing(maximum, minimum_after, false)
+                .or_else(|| self.crossing(lower, minimum_before, false)),
         )
     }
 
     fn crossing(&self, lower: f64, upper: f64, rising: bool) -> Option<RefinedEvent> {
+        if lower >= upper {
+            return None;
+        }
         let lower_height = self.altitude_sine_at(lower) - self.horizon_sine;
         let upper_height = self.altitude_sine_at(upper) - self.horizon_sine;
         let brackets_rise = lower_height < 0.0_f64 && upper_height > 0.0_f64;
@@ -683,14 +687,11 @@ fn local_civil_day_anchor(datetime: &ZonedDateTime) -> Option<DayStart> {
         return Some(DayStart::Gregorian(start.timestamp()));
     }
 
-    let utc = Offset::UTC.to_datetime(start.timestamp());
-    if crate::julian::is_gregorian_reform_gap(start.date())
-        || crate::julian::is_gregorian_reform_gap(utc.date())
-    {
+    if crate::julian::is_gregorian_reform_gap(start.date()) {
         return None;
     }
-    // March 1 at a positive offset can start on a Julian leap day that
-    // Jiff cannot represent. Apply the offset after converting the local label.
+    // Apply the offset on the mixed calendar. The preceding UTC evening can
+    // fall on a Julian leap day or on October 4 just before the reform.
     let offset = f64::from(start.offset().seconds());
     let (jd, phase) = julian_day_and_phase(start.datetime(), -offset);
     Some(DayStart::Historical { jd, phase })
@@ -709,10 +710,11 @@ fn event_coordinates(day: f64) -> (f64, f64) {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::{
-        DayStart, EARTH_SIDEREAL_DAILY_ROTATION_DEGREES, SUN_ELEVATION_AT_HORIZON_DEGREES,
-        SolarDay, approximate_sun_transit_time, approximate_sunrise_time, approximate_sunset_time,
-        delta_t_corrected_event_time, event_local_hour_angle, interpolate_three_day_value,
-        sidereal_time_at_event, sun_altitude_at_event, sun_transit_time, sunrise_or_sunset_time,
+        DayStart, EARTH_SIDEREAL_DAILY_ROTATION_DEGREES, SPA_UNCERTAINTY_DEGREES,
+        SUN_ELEVATION_AT_HORIZON_DEGREES, SolarDay, approximate_sun_transit_time,
+        approximate_sunrise_time, approximate_sunset_time, delta_t_corrected_event_time,
+        event_local_hour_angle, interpolate_three_day_value, sidereal_time_at_event,
+        sun_altitude_at_event, sun_transit_time, sunrise_or_sunset_time,
         sunrise_sunset_local_hour_angle, wrap_interpolation_difference,
     };
     use crate::spa::Observer;
@@ -1289,6 +1291,9 @@ mod tests {
     fn event_altitude_preserves_zenith_and_nadir_under_roundoff() {
         assert!((sun_altitude_at_event(0.015, 0.015, 0.0) - 90.0).abs() < 1e-12_f64);
         assert!((sun_altitude_at_event(0.015, -0.015, 180.0) + 90.0).abs() < 1e-12_f64);
+        let near_pole = 90.0_f64 - 1e-8_f64;
+        assert!((sun_altitude_at_event(0.0, 1e-8, 0.0) - near_pole).abs() < 1e-12_f64);
+        assert!((sun_altitude_at_event(0.0, 1e-8, 180.0) + near_pole).abs() < 1e-12_f64);
         assert!(sun_altitude_at_event(f64::NAN, 0.0, 0.0).is_nan());
     }
 
@@ -1299,15 +1304,19 @@ mod tests {
     }
 
     #[test]
-    fn midnight_in_the_reform_gap_cannot_anchor_events() {
+    fn the_first_gregorian_midnight_follows_the_last_julian_evening() {
         let zone = TimeZone::fixed(Offset::from_hours(2).unwrap());
-        for instant in [utc(1582, 10, 15, 12, 0, 0), utc(1582, 10, 4, 23, 0, 0)] {
-            let local = instant.with_time_zone(zone.clone());
-            assert_eq!(
-                SolarDay::compute(&SpaDateTime::new(local), reference_observer()),
-                Err(crate::SpaTimeError::EventOutOfRange)
-            );
+        let local = utc(1582, 10, 15, 12, 0, 0).with_time_zone(zone.clone());
+        let observer = Observer::try_at_sea_level_isa(40.0, 30.0).unwrap();
+        let day = SolarDay::compute_with_delta_t(&SpaDateTime::new(local), 69.1, observer).unwrap();
+        for event in [day.sunrise.unwrap(), day.transit, day.sunset.unwrap()] {
+            assert_eq!(event.date(), date(1582, 10, 15));
         }
+        let gap = utc(1582, 10, 4, 23, 0, 0).with_time_zone(zone);
+        assert_eq!(
+            SolarDay::compute(&SpaDateTime::new(gap), observer),
+            Err(crate::SpaTimeError::EventOutOfRange)
+        );
     }
 
     #[test]
@@ -1324,7 +1333,7 @@ mod tests {
                 assert!(
                     (position_altitude(crossing, observer) - SUN_ELEVATION_AT_HORIZON_DEGREES)
                         .abs()
-                        < 0.0003_f64
+                        < SPA_UNCERTAINTY_DEGREES
                 );
             }
         }
@@ -1411,6 +1420,25 @@ mod tests {
     }
 
     #[test]
+    fn seasonal_drift_can_cross_the_horizon_beyond_the_daily_minimum() {
+        for (year, day, latitude, longitude, rising) in [
+            (2026, 18, 89.935_f64, 90.0_f64, true),
+            (2024, 22, -89.935_f64, 0.0_f64, false),
+        ] {
+            let time = SpaDateTime::new(utc(year, 3, day, 12, 0, 0));
+            let site = Observer::try_at_sea_level_isa(latitude, longitude).unwrap();
+            let events = SolarDay::compute_with_delta_t(&time, 69.1, site).unwrap();
+            assert_eq!(events.sunrise.is_some(), rising);
+            assert_eq!(events.sunset.is_some(), !rising);
+            let event = events.sunrise.or(events.sunset).unwrap();
+            let before = position_altitude(&event - SignedDuration::from_mins(1), site);
+            let after = position_altitude(&event + SignedDuration::from_mins(1), site);
+            assert_eq!(before < SUN_ELEVATION_AT_HORIZON_DEGREES, rising);
+            assert_eq!(after > SUN_ELEVATION_AT_HORIZON_DEGREES, rising);
+        }
+    }
+
+    #[test]
     fn an_event_crossing_utc_midnight_uses_its_actual_solar_coordinates() {
         use crate::SolarPosition;
 
@@ -1428,7 +1456,7 @@ mod tests {
             position.geocentric_declination,
             position.observer_local_hour_angle,
         );
-        assert!((altitude - SUN_ELEVATION_AT_HORIZON_DEGREES).abs() < 0.0003_f64);
+        assert!((altitude - SUN_ELEVATION_AT_HORIZON_DEGREES).abs() < SPA_UNCERTAINTY_DEGREES);
     }
 
     fn position_altitude(datetime: ZonedDateTime, observer: Observer) -> f64 {
@@ -1468,7 +1496,8 @@ mod tests {
                     if let Some(instant) = instant {
                         let altitude = position_altitude(instant.clone(), observer);
                         assert!(
-                            (altitude - SUN_ELEVATION_AT_HORIZON_DEGREES).abs() < 0.0003_f64,
+                            (altitude - SUN_ELEVATION_AT_HORIZON_DEGREES).abs()
+                                < SPA_UNCERTAINTY_DEGREES,
                             "{instant} at {latitude}: {altitude}"
                         );
                         let before =

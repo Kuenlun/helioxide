@@ -9,7 +9,7 @@ use calendar::{Date, DateTime, SECONDS_PER_DAY, delta_t};
 ghost { use Rattle.calendar.specs as civil };
 ghost { use Rattle.calendar.types as calendar_types };
 ghost { from Rattle.core.specs.Numbers.F64 use abs, rounded };
-ghost { from RattleIeee.Compare use lt, le };
+ghost { from RattleIeee.Compare use lt };
 
 pub const MIN_SPA_YEAR: i32 = -2000;
 pub const MAX_SPA_YEAR: i32 = 6000;
@@ -32,6 +32,17 @@ pub struct ZonedDateTime {
 }
 
 impl ZonedDateTime {
+    fn at_offset(unix_seconds: i64, nanosecond: u32, offset: i32) -> Option<Self>
+        ensures {
+            (t : _) → result ≡ Some t →
+            (t.unix_seconds ≡ unix_seconds) × (t.local.nanosecond ≡ nanosecond) ×
+            (t.offset ≡ offset) × (civil.seconds t.local ≡ unix_seconds +ℤ offset) × civil.Clock t.local
+        }
+    {
+        let local = DateTime::from_unix(unix_seconds.checked_add(offset as i64)?, nanosecond)?;
+        Some(Self { local, offset, unix_seconds })
+    }
+
     // Encode the local midnight on the UTC scale before resolving any offset transition.
     fn midnight(self) -> Option<i64>
         ensures {
@@ -49,6 +60,9 @@ impl TimeZone<'_> {
         ensures {
             (s : ℤ) → result ≡ Some s →
             (pos 0 ≤ℤ s +ℤ types.time-MAX_OFFSET_SECONDS) × (s ≤ℤ types.time-MAX_OFFSET_SECONDS)
+        }
+        ensures fixed {
+            (s v : ℤ) → self ≡ types.time-TimeZone.Fixed s → result ≡ Some v → v ≡ s
         }
     {
         match self {
@@ -70,9 +84,7 @@ impl TimeZone<'_> {
             (civil.seconds t.local ≡ unix_seconds +ℤ t.offset)
         }
     {
-        let offset = self.offset(unix_seconds)?;
-        let local = DateTime::from_unix(unix_seconds.checked_add(offset as i64)?, nanosecond)?;
-        Some(ZonedDateTime { local, offset, unix_seconds })
+        ZonedDateTime::at_offset(unix_seconds, nanosecond, self.offset(unix_seconds)?)
     }
 
     pub fn calendar_date_from_julian_day(self, day: f64) -> Option<ZonedDateTime> {
@@ -92,19 +104,29 @@ impl TimeZone<'_> {
 #[derive(Clone, Copy)]
 pub struct SpaDateTime<'a> {
     utc: DateTime,
+    offset: i32,
     zone: TimeZone<'a>,
     dut1: f64,
+    ghost fixed: { (s : ℤ) → zone ≡ types.time-TimeZone.Fixed s → offset ≡ s },
     ghost stamp: { civil.Stamp utc },
     ghost years: { (types.time-MIN_SPA_YEAR ≤ℤ utc.date.year) × (utc.date.year ≤ℤ types.time-MAX_SPA_YEAR) },
     ghost rotation: { lt (abs dut1) (rounded (pos 1)) ≡ true },
 }
 
 impl<'a> SpaDateTime<'a> {
-    pub fn new(utc: DateTime) -> Result<Self, SpaTimeError> {
+    pub fn new(utc: DateTime) -> Result<Self, SpaTimeError>
+        ensures {
+            (t : _) → result ≡ Ok t → (t.utc ≡ utc) ×
+            (t.zone ≡ types.time-TimeZone.Fixed (pos 0)) × (t.offset ≡ pos 0)
+        }
+    {
         Self::try_new(utc, TimeZone::Fixed(0), 0.0)
     }
 
     pub fn try_new(utc: DateTime, zone: TimeZone<'a>, dut1: f64) -> Result<Self, SpaTimeError>
+        ensures fixed {
+            (t : _) → (s : ℤ) → result ≡ Ok t → zone ≡ types.time-TimeZone.Fixed s → t.offset ≡ s
+        }
         ensures {
             (t : _) → result ≡ Ok t →
             (t.utc ≡ utc) × (t.zone ≡ zone) × (t.dut1 ≡ dut1) × civil.Stamp utc ×
@@ -116,10 +138,10 @@ impl<'a> SpaDateTime<'a> {
         let Some(seconds) = utc.unix_seconds() else {
             return Err(SpaTimeError::InvalidDateTime);
         };
-        if zone.offset(seconds).is_none() {
+        let Some(offset) = zone.offset(seconds) else {
             return Err(SpaTimeError::InvalidTimeZone);
-        }
-        Self { utc, zone, dut1: 0.0 }.try_with_dut1(dut1)
+        };
+        Self { utc, offset, zone, dut1: 0.0 }.try_with_dut1(dut1)
     }
 
     pub fn from_unix(seconds: i64, nanosecond: u32, zone: TimeZone<'a>) -> Result<Self, SpaTimeError>
@@ -138,7 +160,7 @@ impl<'a> SpaDateTime<'a> {
         ensures {
             (t : _) → (result ≡ Ok t) ↔
             ((lt (abs dut1) (rounded (pos 1)) ≡ true) ×
-             (t ≡ record { utc = self.utc; zone = self.zone; dut1 = dut1; }))
+             (t ≡ record { utc = self.utc; offset = self.offset; zone = self.zone; dut1 = dut1; }))
         }
     {
         if !(dut1.abs() < 1.0) {
@@ -171,11 +193,15 @@ impl<'a> SpaDateTime<'a> {
     pub fn datetime(self) -> Result<ZonedDateTime, SpaTimeError>
         ensures {
             (t : _) → result ≡ Ok t →
-            (t.unix_seconds ≡ civil.seconds self.utc) × (t.local.nanosecond ≡ self.utc.nanosecond)
+            (t.unix_seconds ≡ civil.seconds self.utc) × (t.local.nanosecond ≡ self.utc.nanosecond) ×
+            (t.offset ≡ self.offset)
+        }
+        ensures date {
+            (t : _) → result ≡ Ok t → specs.OnLocalDate self.utc self.offset t.local.date
         }
     {
         let seconds = self.utc.unix_seconds().ok_or(SpaTimeError::InvalidDateTime)?;
-        self.zone.project(seconds, self.utc.nanosecond).ok_or(SpaTimeError::InvalidTimeZone)
+        ZonedDateTime::at_offset(seconds, self.utc.nanosecond, self.offset).ok_or(SpaTimeError::InvalidTimeZone)
     }
 
     pub fn dut1(self) -> f64
@@ -211,7 +237,7 @@ fn validate_date(date: Date) -> Result<(), SpaTimeError>
 }
 
 pub(crate) fn validate_delta_t(seconds: f64) -> Result<(), SpaTimeError>
-    ensures { (result ≡ Ok tt) ↔ (le (abs seconds) (rounded calendar_types.SECONDS_PER_DAY) ≡ true) }
+    ensures { (result ≡ Ok tt) ↔ specs.DeltaT seconds }
 {
     if seconds.abs() <= f64::rounded_from(SECONDS_PER_DAY) {
         Ok(())

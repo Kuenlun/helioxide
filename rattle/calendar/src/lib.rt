@@ -216,6 +216,7 @@ impl DateTime {
         ensures valid {
             (t : types.DateTime) → result ≡ Some t → specs.Finite jd × specs.Stamp t × (t.nanosecond ≡ 0)
         }
+        ensures ieee { (t : _) → result ≡ Some t → specs.JulianSecond jd t }
     {
         if !jd.is_finite() {
             return None;
